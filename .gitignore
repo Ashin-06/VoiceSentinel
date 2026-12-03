@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.cache/
+outputs/
+dist/
+build/
+*.egg-info/
+*.duckdb
+*.duckdb.wal
+.DS_Store
+Thumbs.db

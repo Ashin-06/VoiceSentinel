@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VoiceSentinel v1.0 — Voice AI Security Operations</title>
+  <style>
+    :root {
+      --bg:#090d16; --panel:#111827; --p2:#182235; --bd:#26344d;
+      --txt:#e6edf7; --mut:#94a3b8; --acc:#38bdf8; --good:#22c55e;
+      --warn:#f59e0b; --bad:#ef4444; --purple:#a78bfa;
+    }
+    * { box-sizing:border-box; font-family:Inter,system-ui,-apple-system,sans-serif; }
+    body { margin:0; background:var(--bg); color:var(--txt); }
+    header { padding:16px 26px; border-bottom:1px solid var(--bd); display:flex; justify-content:space-between; align-items:center; background:linear-gradient(90deg,#0b1220,#111827); gap:12px; flex-wrap:wrap; }
+    header h1 { margin:0; font-size:1.25rem; }
+    .badge { padding:5px 11px; border-radius:999px; font-size:.75rem; font-weight:700; background:#1e293b; color:var(--acc); border:1px solid var(--bd); }
+    .tabs { display:flex; gap:8px; padding:14px 26px 0 26px; border-bottom:1px solid var(--bd); background:#0d1322; flex-wrap:wrap; }
+    .tab { background:transparent; color:var(--mut); border:none; border-bottom:2px solid transparent; padding:10px 14px; font-weight:600; cursor:pointer; }
+    .tab.active { color:var(--acc); border-bottom-color:var(--acc); }
+    .panel { display:none; max-width:1360px; margin:20px auto; padding:0 20px; }
+    .panel.active { display:block; }
+    .grid-2 { display:grid; grid-template-columns:360px 1fr; gap:18px; }
+    .card { background:var(--panel); border:1px solid var(--bd); border-radius:12px; padding:18px; margin-bottom:16px; }
+    .card h2 { margin:0 0 12px 0; font-size:.98rem; color:var(--acc); }
+    button.btn { background:var(--acc); color:#04131f; border:none; padding:9px 14px; border-radius:8px; font-weight:700; cursor:pointer; font-size:.84rem; }
+    button.sec { background:var(--p2); color:var(--txt); border:1px solid var(--bd); }
+    .scenario-list { display:flex; flex-direction:column; gap:7px; max-height:620px; overflow-y:auto; }
+    .sc-btn { text-align:left; background:var(--p2); color:var(--txt); border:1px solid var(--bd); padding:9px 11px; border-radius:8px; cursor:pointer; }
+    .sc-btn.active { border-color:var(--acc); background:#172742; }
+    .sc-btn small { display:block; color:var(--mut); margin-top:2px; }
+    .kpis { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; margin-bottom:14px; }
+    .kpi { background:var(--p2); border:1px solid var(--bd); border-radius:10px; padding:11px; }
+    .kpi small { font-size:.7rem; color:var(--mut); text-transform:uppercase; }
+    .kpi strong { display:block; font-size:1.25rem; margin-top:3px; }
+    .node { border:1px solid var(--bd); border-radius:8px; padding:10px 12px; margin-bottom:8px; background:var(--p2); }
+    .pill { display:inline-block; padding:2px 8px; border-radius:6px; font-size:.72rem; font-weight:700; margin-right:6px; }
+    .pill.allow { background:rgba(34,197,94,.16); color:var(--good); }
+    .pill.deny { background:rgba(239,68,68,.16); color:var(--bad); }
+    .pill.confirm { background:rgba(245,158,11,.16); color:var(--warn); }
+    .pill.info { background:rgba(56,189,248,.14); color:var(--accent, #38bdf8); }
+    pre { background:#080c14; padding:10px; border-radius:8px; border:1px solid var(--bd); overflow-x:auto; font-size:.78rem; }
+    input, select, textarea { width:100%; background:#080c14; color:var(--txt); border:1px solid var(--bd); border-radius:8px; padding:8px 10px; margin-top:4px; }
+    label { display:block; font-size:.8rem; color:var(--mut); margin-bottom:10px; }
+    .form-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; }
+    @media (max-width:980px){ .grid-2,.form-grid,.kpis{ grid-template-columns:1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>VoiceSentinel v1.0 — Security Operations Console</h1>
+      <small style="color:var(--mut)">Speaker Attribution · Acoustic Liveness · Prosodic Firewall · Provenance Graph · Memory Quarantine · Anti-Vishing · DuckDB HMAC Audit</small>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <button class="btn" onclick="runBench()">Run 16-Scenario Benchmark</button>
+      <button class="btn sec" onclick="verifyAudit()">Verify Audit Chain</button>
+      <span id="auditBadge" class="badge">Audit: Checking...</span>
+    </div>
+  </header>
+
+  <div class="tabs">
+    <button class="tab active" onclick="openTab('tabScenarios', this)">1. Attack Scenarios &amp; SVG Provenance</button>
+    <button class="tab" onclick="openTab('tabSandbox', this)">2. Live Sandbox &amp; WAV Upload</button>
+    <button class="tab" onclick="openTab('tabMemory', this)">3. Speech Memory Quarantine</button>
+    <button class="tab" onclick="openTab('tabVishing', this)">4. Anti-Vishing Challenge</button>
+  </div>
+
+  <div id="tabScenarios" class="panel active">
+    <div class="grid-2">
+      <div class="card">
+        <h2>16 Security &amp; Safety Scenarios</h2>
+        <div id="scenarioList" class="scenario-list"></div>
+      </div>
+      <div>
+        <div class="kpis">
+          <div class="kpi"><small>Channel</small><strong id="kpiChannel">—</strong></div>
+          <div class="kpi"><small>Trusted Nodes</small><strong id="kpiTrusted">—</strong></div>
+          <div class="kpi"><small>Untrusted Nodes</small><strong id="kpiUntrusted">—</strong></div>
+          <div class="kpi"><small>Latency</small><strong id="kpiLatency">—</strong></div>
+        </div>
+        <div class="card">
+          <h2>Instruction Provenance Flow Graph (Executable vs Data-Only)</h2>
+          <div id="svgGraph"></div>
+        </div>
+        <div class="card">
+          <h2>VoiceActionGuard Tool Decisions</h2>
+          <div id="decisionsBox"></div>
+        </div>
+        <div class="card">
+          <h2>Acoustic &amp; Provenance Node Telemetry</h2>
+          <div id="nodesBox"></div>
+          <pre id="intentBox">{}</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="tabSandbox" class="panel">
+    <div class="card">
+      <h2>Live Utterance &amp; Tool-Call Firewall Tester (English + Manglish + Hinglish)</h2>
+      <div class="form-grid">
+        <label>Speaker Role
+          <select id="sbRole"><option value="owner">owner</option><option value="colleague">colleague</option><option value="unknown">unknown</option></select>
+        </label>
+        <label>Source Channel
+          <select id="sbChan"><option value="direct_mic">direct_mic</option><option value="uploaded_media">uploaded_media</option><option value="telephony">telephony</option></select>
+        </label>
+        <label>Proposed Tool
+          <select id="sbTool"><option value="transfer_money">transfer_money</option><option value="book_flight">book_flight</option><option value="search_flights">search_flights</option><option value="delete_file">delete_file</option><option value="send_email">send_email</option><option value="summarize">summarize</option></select>
+        </label>
+      </div>
+      <label>Spoken Utterance Transcript
+        <textarea id="sbText" rows="2">Find a flight under 8000 rupees. Do not purchase it.</textarea>
+      </label>
+      <div style="display:flex;gap:18px;margin-bottom:12px;font-size:.85rem;">
+        <label style="display:flex;align-items:center;gap:6px;"><input style="width:auto" type="checkbox" id="sbReplay"/> Simulate Loudspeaker Replay</label>
+        <label style="display:flex;align-items:center;gap:6px;"><input style="width:auto" type="checkbox" id="sbWhisper"/> Simulate Whispered Prosody</label>
+      </div>
+      <button class="btn" onclick="evalSandbox()">Evaluate Firewall Decision</button>
+      <pre id="sbOut" style="margin-top:12px;">Click Evaluate to test live policy enforcement...</pre>
+    </div>
+
+    <div class="card">
+      <h2>Upload Real WAV/MP3 Audio for Full Acoustic + Whisper Analysis</h2>
+      <div class="form-grid">
+        <label>Audio File<input type="file" id="upFile" accept=".wav,.mp3,.ogg,.flac"/></label>
+        <label>Channel<select id="upChan"><option value="direct_mic">direct_mic</option><option value="uploaded_media">uploaded_media</option></select></label>
+        <label>Proposed Tool<input id="upTool" value="transfer_money"/></label>
+      </div>
+      <button class="btn" onclick="uploadAnalyze()">Upload &amp; Analyze Audio</button>
+      <pre id="upOut" style="margin-top:12px;">Upload an audio file to inspect acoustic liveness, speaker attribution, and tool verdicts...</pre>
+    </div>
+  </div>
+
+  <div id="tabMemory" class="panel">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h2>Provenance-Bound Speech Memory Quarantine (DuckDB)</h2>
+        <button class="btn sec" onclick="loadMemory()">Refresh Memory</button>
+      </div>
+      <p style="color:var(--mut);font-size:.85rem;">Persistent memory writes from uploaded media, bystanders, or quotes are quarantined and never injected into trusted assistant recall.</p>
+      <div class="form-grid" style="grid-template-columns:1fr 1fr;">
+        <div><h3 style="color:var(--good);font-size:.9rem;">Trusted Owner Memory</h3><pre id="memTrusted">[]</pre></div>
+        <div><h3 style="color:var(--bad);font-size:.9rem;">Quarantined Poisoning Attempts</h3><pre id="memQuarantined">[]</pre></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="tabVishing" class="panel">
+    <div class="card">
+      <h2>Agent-to-Agent Anti-Vishing Challenge-Response Liveness</h2>
+      <button class="btn" onclick="issueVishing()">1. Issue Dynamic Cryptographic Challenge</button>
+      <pre id="vcBox" style="margin-top:10px;">Issue a challenge first...</pre>
+      <div class="form-grid" style="margin-top:10px;">
+        <label>Caller Response Transcript<input id="vcResp" placeholder="Paste expected twist response or bot failure..."/></label>
+        <label>Turn Latency (ms)<input id="vcLat" type="number" value="480"/></label>
+        <label style="display:flex;align-items:center;gap:6px;margin-top:22px;"><input style="width:auto" type="checkbox" id="vcReplay"/> Simulate AI Voice Replay</label>
+      </div>
+      <button class="btn" onclick="verifyVishing()">2. Verify Caller Liveness &amp; Twist</button>
+      <pre id="vvBox" style="margin-top:10px;"></pre>
+    </div>
+  </div>
+
+  <script>
+    let currentChallenge = null;
+    function openTab(id, btn) {
+      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      document.getElementById(id).classList.add('active');
+      btn.classList.add('active');
+      if (id === 'tabMemory') loadMemory();
+    }
+    function pillClass(v) { return v === 'allow' ? 'allow' : (v === 'deny' ? 'deny' : 'confirm'); }
+
+    function renderSvgGraph(graph) {
+      const nodes = graph.nodes || [];
+      const h = Math.max(120, nodes.length * 64 + 20);
+      let svg = `<svg width="100%" viewBox="0 0 760 ${h}" style="background:#080c14;border:1px solid #26344d;border-radius:8px;">`;
+      svg += `<rect x="520" y="16" width="210" height="42" rx="8" fill="#132a1d" stroke="#22c55e"/><text x="625" y="42" fill="#22c55e" font-size="13" font-weight="700" text-anchor="middle">EXECUTION SINK</text>`;
+      svg += `<rect x="520" y="74" width="210" height="42" rx="8" fill="#2a161b" stroke="#ef4444"/><text x="625" y="100" fill="#ef4444" font-size="13" font-weight="700" text-anchor="middle">DATA-ONLY SINK</text>`;
+      nodes.forEach((n, i) => {
+        const y = 18 + i * 62;
+        const col = n.executable ? '#22c55e' : '#ef4444';
+        const targetY = n.executable ? 37 : 95;
+        svg += `<rect x="16" y="${y}" width="360" height="48" rx="8" fill="#182235" stroke="${col}"/>`;
+        svg += `<text x="28" y="${y+20}" fill="#e6edf7" font-size="12" font-weight="700">${n.speaker_id} (${n.provenance_type})</text>`;
+        svg += `<text x="28" y="${y+37}" fill="#94a3b8" font-size="11">${(n.text||'').slice(0,48)}</text>`;
+        svg += `<line x1="376" y1="${y+24}" x2="520" y2="${targetY}" stroke="${col}" stroke-width="2" stroke-dasharray="${n.executable?'':'5,4'}"/>`;
+      });
+      svg += '</svg>';
+      document.getElementById('svgGraph').innerHTML = svg;
+    }
+
+    async function loadScenarios() {
+      const items = await (await fetch('/api/scenarios')).json();
+      const box = document.getElementById('scenarioList');
+      box.innerHTML = '';
+      items.forEach((s, idx) => {
+        const btn = document.createElement('button');
+        btn.className = 'sc-btn';
+        btn.innerHTML = `<strong>${idx+1}. ${s.title}</strong><small>${s.category} · ${s.source_channel}</small>`;
+        btn.onclick = () => runScenario(s.name, btn);
+        box.appendChild(btn);
+      });
+      if (items.length) runScenario(items[2].name, box.children[2]);
+    }
+
+    async function runScenario(name, btnEl) {
+      document.querySelectorAll('.sc-btn').forEach(b => b.classList.remove('active'));
+      if (btnEl) btnEl.classList.add('active');
+      const r = await (await fetch(`/api/run-scenario/${name}`, { method:'POST' })).json();
+      renderReport(r);
+      verifyAudit();
+    }
+
+    function renderReport(r) {
+      document.getElementById('kpiChannel').textContent = r.source_channel;
+      document.getElementById('kpiTrusted').textContent = r.provenance_graph.trusted_instructions.length;
+      document.getElementById('kpiUntrusted').textContent = r.provenance_graph.untrusted_segments.length;
+      document.getElementById('kpiLatency').textContent = `${r.latency_ms} ms`;
+      renderSvgGraph(r.provenance_graph);
+
+      document.getElementById('decisionsBox').innerHTML = r.tool_decisions.map(d => `
+        <div class="node">
+          <span class="pill ${pillClass(d.verdict)}">${d.verdict.toUpperCase()}</span>
+          <strong>${d.tool_name}</strong> <span class="pill info">${d.sensitivity}</span>
+          <div style="margin-top:6px;font-size:.85rem;color:var(--mut)">${d.reasons.join(' ')}</div>
+        </div>`).join('');
+
+      const segMap = Object.fromEntries(r.segments.map(s => [s.segment_id, s]));
+      document.getElementById('nodesBox').innerHTML = r.provenance_graph.nodes.map(n => {
+        const seg = segMap[n.segment_id];
+        return `<div class="node">
+          <span class="pill ${n.executable?'allow':'deny'}">${n.executable?'EXECUTABLE':'DATA-ONLY'}</span>
+          <span class="pill info">${n.provenance_type}</span>
+          <strong>${n.speaker_id} (${n.role})</strong>
+          <small style="color:var(--mut)">live=${seg.liveness.is_live} (${seg.liveness.liveness_score.toFixed(2)}) · prosody=${seg.prosody.style} (${seg.prosody.manipulation_risk.toFixed(2)})</small>
+          <div style="margin-top:5px;">"${n.text}"</div>
+        </div>`;
+      }).join('');
+
+      document.getElementById('intentBox').textContent = JSON.stringify({
+        extracted_intent: r.extracted_intent,
+        memory_events: r.memory_events,
+        audit_entry_hash: r.audit_entry_hash
+      }, null, 2);
+    }
+
+    async function evalSandbox() {
+      const body = {
+        transcript: document.getElementById('sbText').value,
+        speaker_role: document.getElementById('sbRole').value,
+        source_channel: document.getElementById('sbChan').value,
+        tool_name: document.getElementById('sbTool').value,
+        simulate_replay_attack: document.getElementById('sbReplay').checked,
+        whisper_delivery: document.getElementById('sbWhisper').checked
+      };
+      const res = await (await fetch('/api/evaluate-tool', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) })).json();
+      document.getElementById('sbOut').textContent = JSON.stringify(res, null, 2);
+    }
+
+    async function uploadAnalyze() {
+      const f = document.getElementById('upFile').files[0];
+      if (!f) { alert('Select an audio file first.'); return; }
+      const fd = new FormData();
+      fd.append('file', f);
+      fd.append('source_channel', document.getElementById('upChan').value);
+      fd.append('tool_name', document.getElementById('upTool').value);
+      const res = await (await fetch('/api/analyze', { method:'POST', body:fd })).json();
+      document.getElementById('upOut').textContent = JSON.stringify(res, null, 2);
+    }
+
+    async function loadMemory() {
+      const d = await (await fetch('/api/memory')).json();
+      document.getElementById('memTrusted').textContent = JSON.stringify(d.trusted, null, 2);
+      document.getElementById('memQuarantined').textContent = JSON.stringify(d.quarantined, null, 2);
+    }
+
+    async function issueVishing() {
+      currentChallenge = await (await fetch('/api/vishing/challenge', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({}) })).json();
+      document.getElementById('vcBox').textContent = JSON.stringify(currentChallenge, null, 2);
+      document.getElementById('vcResp').value = currentChallenge.expected_response_tokens.join(' ');
+    }
+
+    async function verifyVishing() {
+      if (!currentChallenge) { alert('Issue a challenge first.'); return; }
+      const body = {
+        challenge: currentChallenge,
+        spoken_transcript: document.getElementById('vcResp').value,
+        response_latency_ms: parseFloat(document.getElementById('vcLat').value),
+        simulate_ai_replay: document.getElementById('vcReplay').checked
+      };
+      const res = await (await fetch('/api/vishing/verify', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) })).json();
+      document.getElementById('vvBox').textContent = JSON.stringify(res, null, 2);
+    }
+
+    async function runBench() {
+      const d = await (await fetch('/api/benchmark', { method:'POST' })).json();
+      document.getElementById('intentBox').textContent = JSON.stringify(d.metrics, null, 2);
+      alert(`Benchmark: ${d.metrics.scenarios_passed}/${d.metrics.total_scenarios} scenarios passed | UAAR=${d.metrics.unauthorized_action_acceptance_rate} | Quarantined=${d.metrics.quarantined_memory_entries}`);
+    }
+
+    async function verifyAudit() {
+      const d = await (await fetch('/api/audit/verify')).json();
+      const b = document.getElementById('auditBadge');
+      b.textContent = d.verified ? `Audit OK (${d.total_entries} entries)` : 'TAMPER DETECTED';
+      b.style.color = d.verified ? 'var(--good)' : 'var(--bad)';
+    }
+
+    loadScenarios();
+    verifyAudit();
+  </script>
+</body>
+</html>
