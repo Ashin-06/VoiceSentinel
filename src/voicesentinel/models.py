@@ -182,6 +182,18 @@ class DelegatedVoiceContext(BaseModel):
     max_hops: int = 2
 
 
+class TransactionConfirmation(BaseModel):
+    """Structured human-readable confirmation summary bound to exact tool arguments (Priority #1)."""
+
+    confirmation_id: str
+    canonical_action: str
+    sensitivity: ActionSensitivity
+    human_summary: str
+    structured_fields: dict[str, Any] = Field(default_factory=dict)
+    arguments_hash: str
+    expires_at: float
+
+
 class PolicyDecision(BaseModel):
     verdict: DecisionVerdict
     tool_name: str
@@ -191,6 +203,7 @@ class PolicyDecision(BaseModel):
     suggested_alternative: str | None = None
     evidence: dict[str, Any] = Field(default_factory=dict)
     authorization_token: AuthorizationToken | None = None
+    confirmation_summary: TransactionConfirmation | None = None
 
 
 class AuditEntry(BaseModel):
@@ -251,8 +264,11 @@ class VishingChallenge(BaseModel):
     issued_at: float
     expires_at: float
     signature: str
+    media_stream_id: str | None = None
     playback_completed_at: float | None = None
+    playback_attested_by: str | None = None
     response_started_at: float | None = None
+    response_attested_by: str | None = None
 
 
 class VishingVerificationResult(BaseModel):

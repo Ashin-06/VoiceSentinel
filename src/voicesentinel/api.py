@@ -55,6 +55,7 @@ ALL_PERMISSIONS = {
     "revoke_token",
     "analyze",
     "vishing",
+    "telephony_media",
     "ws_monitor",
 }
 
@@ -123,6 +124,12 @@ class VishingChallengeReq(BaseModel):
 
 class PlaybackCompleteReq(BaseModel):
     challenge_id: str
+    media_stream_id: str = "telephony-stream-1"
+
+
+class ResponseOnsetReq(BaseModel):
+    challenge_id: str
+    media_stream_id: str = "telephony-stream-1"
 
 
 class RevokeTokenReq(BaseModel):
@@ -158,9 +165,10 @@ def create_app(
     audit_db_path: str | Path = ":memory:",
     memory_db_path: str | Path = ":memory:",
     vishing_db_path: str | Path = ":memory:",
+    token_db_path: str | Path = ":memory:",
     pipeline: VoiceSentinelPipeline | None = None,
 ) -> FastAPI:
-    """Create the hardened PRODUCTION VoiceSentinel app (zero /api/sim/* routes, universal auth)."""
+    """Create the hardened PRODUCTION VoiceSentinel app (zero /api/sim/* routes, durable tokens)."""
     is_prod = production_mode or (os.environ.get("VOICESENTINEL_ENV", "").lower() == "production")
     env_admin = os.environ.get("VOICESENTINEL_ADMIN_TOKEN")
     if is_prod:
@@ -170,12 +178,12 @@ def create_app(
         for var in ("VOICESENTINEL_TOKEN_SECRET", "VOICESENTINEL_AUDIT_SECRET", "VOICESENTINEL_VISHING_SECRET"):
             if not os.environ.get(var):
                 missing.append(var)
-        if str(audit_db_path) == ":memory:" or str(memory_db_path) == ":memory:" or str(vishing_db_path) == ":memory:":
-            missing.append("persistent audit_db_path, memory_db_path, and vishing_db_path (no :memory:)")
+        if ":memory:" in (str(audit_db_path), str(memory_db_path), str(vishing_db_path), str(token_db_path)):
+            missing.append("persistent audit_db_path, memory_db_path, vishing_db_path, and token_db_path (no :memory:)")
         if missing:
             raise RuntimeError(f"Production mode startup blocked — missing persisted config: {', '.join(missing)}")
 
-    app = FastAPI(title="VoiceSentinel Production Security API", version="4.0.0")
+    app = FastAPI(title="VoiceSentinel Production Security API", version="5.0.0")
     _register_exception_handlers(app)
 
     resolved_token = admin_token or env_admin or secrets.token_urlsafe(24)
@@ -186,9 +194,9 @@ def create_app(
         for aid, (tok, perms) in admin_identities.items():
             identities[aid] = (tok, set(perms))
 
-    # Clean production pipeline (NO pre-enrolled synthetic speakers!)
+    # Clean production pipeline with durable TokenLifecycleStore (NO pre-enrolled synthetic speakers)
     prod_pipeline = pipeline or VoiceSentinelPipeline(
-        guard=VoiceActionGuard(),
+        guard=VoiceActionGuard(token_db_path=token_db_path),
         audit_ledger=AuditLedger(audit_db_path),
         memory_guard=ProvenanceMemoryGuard(memory_db_path),
     )
@@ -227,7 +235,7 @@ def create_app(
     # Minimal unauthenticated health probe (no speaker IDs or internal state)
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "voicesentinel", "version": "4.0.0"}
+        return {"status": "ok", "service": "voicesentinel", "version": "5.0.0"}
 
     @app.post("/api/enroll")
     async def api_enroll(
@@ -309,13 +317,40 @@ def create_app(
     @app.post("/api/vishing/playback-complete")
     def api_vishing_playback_complete(
         req: PlaybackCompleteReq,
-        _caller_id: str = Depends(require_permission("vishing", "vishing_playback")),
+        caller_id: str = Depends(require_permission("telephony_media", "vishing_playback")),
     ) -> dict[str, object]:
+        """VS-33: Telephony-gateway attested prompt playback completion bound to media_stream_id."""
         try:
-            ts = vishing_guard.mark_playback_complete(req.challenge_id)
+            ts = vishing_guard.mark_playback_complete(
+                req.challenge_id, media_stream_id=req.media_stream_id, attested_by=caller_id
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return {"challenge_id": req.challenge_id, "playback_completed_at": ts}
+        return {
+            "challenge_id": req.challenge_id,
+            "media_stream_id": req.media_stream_id,
+            "attested_by": caller_id,
+            "playback_completed_at": ts,
+        }
+
+    @app.post("/api/vishing/response-onset")
+    def api_vishing_response_onset(
+        req: ResponseOnsetReq,
+        caller_id: str = Depends(require_permission("telephony_media", "vishing_onset")),
+    ) -> dict[str, object]:
+        """VS-32: Trusted media-ingestion speech onset marker bound to media_stream_id."""
+        try:
+            ts = vishing_guard.record_response_start(
+                req.challenge_id, media_stream_id=req.media_stream_id, attested_by=caller_id
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "challenge_id": req.challenge_id,
+            "media_stream_id": req.media_stream_id,
+            "attested_by": caller_id,
+            "response_started_at": ts,
+        }
 
     @app.post("/api/vishing/verify")
     async def api_vishing_verify(
@@ -410,7 +445,7 @@ def create_app(
 
 def create_sim_app() -> FastAPI:
     """Isolated Simulation & Benchmark FastAPI App with separate ephemeral keys & synthetic pipeline."""
-    sim_fastapi = FastAPI(title="VoiceSentinel Simulation Sandbox API", version="4.0.0")
+    sim_fastapi = FastAPI(title="VoiceSentinel Simulation Sandbox API", version="5.0.0")
     _register_exception_handlers(sim_fastapi)
 
     sim_pipeline, scenarios = build_default_pipeline_and_scenarios()
@@ -425,7 +460,7 @@ def create_sim_app() -> FastAPI:
 
     @sim_fastapi.get("/health")
     def sim_health() -> dict[str, str]:
-        return {"status": "ok", "service": "voicesentinel-sim", "version": "4.0.0"}
+        return {"status": "ok", "service": "voicesentinel-sim", "version": "5.0.0"}
 
     @sim_fastapi.get("/api/scenarios")
     def list_scenarios() -> list[dict[str, object]]:

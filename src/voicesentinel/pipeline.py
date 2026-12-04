@@ -23,6 +23,7 @@ from voicesentinel.models import (
 from voicesentinel.policy.audit import AuditLedger
 from voicesentinel.policy.engine import VoiceActionGuard
 from voicesentinel.policy.memory_guard import ProvenanceMemoryGuard
+from voicesentinel.policy.session_trust import VoiceSessionTrustTracker
 from voicesentinel.semantic.asr import ASRBackend, FasterWhisperASR
 from voicesentinel.semantic.intent import analyze_intent
 from voicesentinel.semantic.provenance import build_provenance_graph
@@ -38,12 +39,14 @@ class VoiceSentinelPipeline:
         guard: VoiceActionGuard | None = None,
         audit_ledger: AuditLedger | None = None,
         memory_guard: ProvenanceMemoryGuard | None = None,
+        session_trust: VoiceSessionTrustTracker | None = None,
     ) -> None:
         self.registry = registry or SpeakerRegistry()
         self.asr = asr or FasterWhisperASR(model_size="tiny", device="cpu")
         self.guard = guard or VoiceActionGuard()
         self.audit = audit_ledger or AuditLedger(":memory:")
         self.memory_guard = memory_guard or ProvenanceMemoryGuard(":memory:")
+        self.session_trust = session_trust or VoiceSessionTrustTracker()
 
     def enroll_speaker(
         self, speaker_id: str, role: SpeakerRole, audio: np.ndarray, sr: int = 16000
@@ -178,7 +181,14 @@ class VoiceSentinelPipeline:
             for tool in (proposed_tools or [])
         ]
 
-        # Evaluate provenance-bound persistent memory writes
+        # Evaluate provenance-bound persistent memory writes & session continuity
+        continuity_alerts: list[str] = []
+        for s in segments:
+            continuity_alerts.extend(
+                self.session_trust.observe_turn(
+                    sid, s.attribution.speaker_id, s.attribution.role, source_channel, s.liveness.is_live
+                )
+            )
         seg_map = {s.segment_id: s for s in segments}
         memory_events: list[MemoryEvaluationResult] = []
         for node in provenance.nodes:
@@ -234,9 +244,10 @@ class VoiceSentinelPipeline:
                     {"tool": d.tool_name, "verdict": d.verdict.value, "violated_rules": d.violated_rules}
                     for d in decisions
                 ],
+                "continuity_alerts": sorted(set(continuity_alerts)),
                 "memory_quarantined": sum(1 for m in memory_events if m.quarantined),
             },
-            tool_versions={"voicesentinel": "4.0.0", "asr": self.asr.name},
+            tool_versions={"voicesentinel": "5.0.0", "asr": self.asr.name},
         )
 
         return AnalysisReport(

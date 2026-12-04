@@ -1,4 +1,4 @@
-"""Agent-to-Agent Vishing & Cryptographic Challenge-Response Protocol (DuckDB atomic, server-timed)."""
+"""Agent-to-Agent Vishing & Challenge-Response Protocol (DuckDB atomic, attested playback & response onset)."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ _WORD_POOL = [
 
 
 class VishingChallengeGuard:
-    """Atomic DuckDB-backed one-time challenge-response + acoustic liveness guard (VS-19/20/21)."""
+    """Atomic DuckDB-backed one-time challenge-response + attested telephony timing guard (VS-32/33)."""
 
     def __init__(
         self,
@@ -74,8 +74,11 @@ class VishingChallengeGuard:
                     session_id VARCHAR NOT NULL,
                     payload_json VARCHAR NOT NULL,
                     issued_at DOUBLE NOT NULL,
+                    media_stream_id VARCHAR,
                     playback_completed_at DOUBLE,
+                    playback_attested_by VARCHAR,
                     response_started_at DOUBLE,
+                    response_attested_by VARCHAR,
                     expires_at DOUBLE NOT NULL,
                     consumed BOOLEAN NOT NULL DEFAULT FALSE,
                     consumed_at DOUBLE
@@ -90,7 +93,6 @@ class VishingChallengeGuard:
         return hmac.new(self._secret, payload, hashlib.sha256).hexdigest()
 
     def to_public(self, challenge: VishingChallenge) -> PublicVishingChallenge:
-        """Strip server-only expected tokens and HMAC signature before sending to caller (VS-19)."""
         return PublicVishingChallenge(
             challenge_id=challenge.challenge_id,
             session_id=challenge.session_id,
@@ -132,12 +134,11 @@ class VishingChallengeGuard:
             con.execute(
                 """
                 INSERT INTO vishing_challenges
-                (challenge_id, session_id, payload_json, issued_at, playback_completed_at, response_started_at, expires_at, consumed, consumed_at)
-                VALUES (?, ?, ?, ?, NULL, NULL, ?, FALSE, NULL)
+                (challenge_id, session_id, payload_json, issued_at, media_stream_id, playback_completed_at, playback_attested_by, response_started_at, response_attested_by, expires_at, consumed, consumed_at)
+                VALUES (?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, FALSE, NULL)
                 """,
                 [cid, session_id, payload, now, exp],
             )
-            # Bounded cleanup of long-expired records
             con.execute("DELETE FROM vishing_challenges WHERE expires_at < ?", [now - 300.0])
         return ch
 
@@ -145,7 +146,7 @@ class VishingChallengeGuard:
         with self._lock, self._conn() as con:
             row = con.execute(
                 """
-                SELECT payload_json, playback_completed_at, response_started_at
+                SELECT payload_json, media_stream_id, playback_completed_at, playback_attested_by, response_started_at, response_attested_by
                 FROM vishing_challenges WHERE challenge_id = ?
                 """,
                 [challenge_id],
@@ -153,40 +154,70 @@ class VishingChallengeGuard:
         if row is None:
             return None
         ch = VishingChallenge.model_validate_json(row[0])
-        return ch.model_copy(update={"playback_completed_at": row[1], "response_started_at": row[2]})
+        return ch.model_copy(
+            update={
+                "media_stream_id": row[1],
+                "playback_completed_at": row[2],
+                "playback_attested_by": row[3],
+                "response_started_at": row[4],
+                "response_attested_by": row[5],
+            }
+        )
 
-    def mark_playback_complete(self, challenge_id: str, completed_at: float | None = None) -> float:
-        """Record server-verified prompt playback completion timestamp for latency measurement (VS-20)."""
+    def mark_playback_complete(
+        self,
+        challenge_id: str,
+        completed_at: float | None = None,
+        *,
+        media_stream_id: str = "telephony-stream-1",
+        attested_by: str = "telephony-gateway",
+    ) -> float:
+        """Record server-attested prompt playback completion bound to a media stream (VS-33)."""
         ts = float(completed_at if completed_at is not None else time.time())
         with self._lock, self._conn() as con:
             row = con.execute(
-                "SELECT 1 FROM vishing_challenges WHERE challenge_id = ?",
+                "SELECT media_stream_id FROM vishing_challenges WHERE challenge_id = ?",
                 [challenge_id],
             ).fetchone()
             if row is None:
                 raise KeyError(f"Unknown challenge_id: {challenge_id}")
+            if row[0] is not None and str(row[0]) != media_stream_id:
+                raise ValueError("MEDIA_STREAM_MISMATCH")
             con.execute(
-                "UPDATE vishing_challenges SET playback_completed_at = ? WHERE challenge_id = ?",
-                [ts, challenge_id],
+                "UPDATE vishing_challenges SET media_stream_id = ?, playback_completed_at = ?, playback_attested_by = ? WHERE challenge_id = ?",
+                [media_stream_id, ts, attested_by, challenge_id],
             )
         return ts
 
-    def record_response_start(self, challenge_id: str, started_at: float | None = None) -> float:
+    def record_response_start(
+        self,
+        challenge_id: str,
+        started_at: float | None = None,
+        *,
+        media_stream_id: str = "telephony-stream-1",
+        attested_by: str = "telephony-gateway",
+    ) -> float:
+        """Record server-attested speech onset from trusted media ingestion (VS-32)."""
         ts = float(started_at if started_at is not None else time.time())
         with self._lock, self._conn() as con:
+            row = con.execute(
+                "SELECT media_stream_id FROM vishing_challenges WHERE challenge_id = ?",
+                [challenge_id],
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown challenge_id: {challenge_id}")
+            if row[0] is not None and str(row[0]) != media_stream_id:
+                raise ValueError("MEDIA_STREAM_MISMATCH")
             con.execute(
-                "UPDATE vishing_challenges SET response_started_at = ? WHERE challenge_id = ?",
-                [ts, challenge_id],
+                "UPDATE vishing_challenges SET media_stream_id = ?, response_started_at = ?, response_attested_by = ? WHERE challenge_id = ?",
+                [media_stream_id, ts, attested_by, challenge_id],
             )
         return ts
 
     def purge_expired(self, now: float | None = None) -> int:
         cutoff = float(now if now is not None else time.time())
         with self._lock, self._conn() as con:
-            n_row = con.execute(
-                "SELECT COUNT(*) FROM vishing_challenges WHERE expires_at < ?",
-                [cutoff],
-            ).fetchone()
+            n_row = con.execute("SELECT COUNT(*) FROM vishing_challenges WHERE expires_at < ?", [cutoff]).fetchone()
             count = int(n_row[0]) if n_row else 0
             con.execute("DELETE FROM vishing_challenges WHERE expires_at < ?", [cutoff])
         return count
@@ -202,14 +233,13 @@ class VishingChallengeGuard:
         return out
 
     def _atomic_consume(self, challenge_id: str) -> tuple[bool, str, VishingChallenge | None]:
-        """Atomically verify challenge exists & unconsumed, marking consumed in a single transaction (VS-21)."""
         now = time.time()
         with self._lock, self._conn() as con:
             con.execute("BEGIN TRANSACTION")
             try:
                 row = con.execute(
                     """
-                    SELECT payload_json, playback_completed_at, response_started_at, consumed
+                    SELECT payload_json, media_stream_id, playback_completed_at, playback_attested_by, response_started_at, response_attested_by, consumed
                     FROM vishing_challenges WHERE challenge_id = ?
                     """,
                     [challenge_id],
@@ -217,7 +247,7 @@ class VishingChallengeGuard:
                 if row is None:
                     con.execute("ROLLBACK")
                     return False, "UNKNOWN_CHALLENGE", None
-                if bool(row[3]):
+                if bool(row[6]):
                     con.execute("ROLLBACK")
                     return False, "CHALLENGE_ALREADY_CONSUMED", None
                 con.execute(
@@ -226,7 +256,13 @@ class VishingChallengeGuard:
                 )
                 con.execute("COMMIT")
                 ch = VishingChallenge.model_validate_json(row[0]).model_copy(
-                    update={"playback_completed_at": row[1], "response_started_at": row[2]}
+                    update={
+                        "media_stream_id": row[1],
+                        "playback_completed_at": row[2],
+                        "playback_attested_by": row[3],
+                        "response_started_at": row[4],
+                        "response_attested_by": row[5],
+                    }
                 )
                 return True, "OK", ch
             except Exception:
@@ -270,20 +306,22 @@ class VishingChallengeGuard:
             if db_ch is not None:
                 stored_ch = db_ch
 
-        # VS-20: Compute latency from playback completion to response start when available
+        # VS-32: Only enforce strict timing when BOTH attested playback completion & response onset exist
         if response_latency_ms is not None:
             eff_latency_ms = float(response_latency_ms)
             latency_mode = "caller_test_override"
             advisory_only = False
-        elif stored_ch.playback_completed_at is not None:
-            end_ts = stored_ch.response_started_at if stored_ch.response_started_at is not None else time.time()
-            eff_latency_ms = max(0.0, (end_ts - stored_ch.playback_completed_at) * 1000.0)
-            latency_mode = "playback_to_response"
+        elif stored_ch.playback_completed_at is not None and stored_ch.response_started_at is not None:
+            eff_latency_ms = max(0.0, (stored_ch.response_started_at - stored_ch.playback_completed_at) * 1000.0)
+            latency_mode = "trusted_playback_to_response_onset"
             advisory_only = False
+        elif stored_ch.playback_completed_at is not None:
+            eff_latency_ms = max(0.0, (time.time() - stored_ch.playback_completed_at) * 1000.0)
+            latency_mode = "uncalibrated_includes_upload_and_asr"
+            advisory_only = True
         else:
             eff_latency_ms = max(0.0, (time.time() - stored_ch.issued_at) * 1000.0)
             latency_mode = "issuance_fallback_uncalibrated"
-            # Treat uncalibrated issuance-to-verify time as advisory only (includes audio prompt playback!)
             advisory_only = True
 
         expected_sig = self._sign(
@@ -318,11 +356,11 @@ class VishingChallengeGuard:
         if not raw_latency_ok:
             if advisory_only:
                 reasons.append(
-                    f"Advisory latency notice: total elapsed ({eff_latency_ms:.0f} ms) since issuance without playback marker."
+                    f"Advisory latency notice ({latency_mode}): {eff_latency_ms:.0f} ms (upload/ASR included without response onset)."
                 )
             else:
                 reasons.append(
-                    f"Playback-to-response latency ({eff_latency_ms:.0f} ms) exceeds threshold ({self.max_human_latency_ms:.0f} ms)."
+                    f"Playback-to-response-onset latency ({eff_latency_ms:.0f} ms) exceeds threshold ({self.max_human_latency_ms:.0f} ms)."
                 )
 
         if not sig_ok or not not_expired or not twist_ok:
@@ -332,7 +370,7 @@ class VishingChallengeGuard:
         else:
             verdict = "CHALLENGE_PASSED_LIVE_SIGNALS"
             reasons.append(
-                "Passed one-time challenge twist and acoustic liveness checks (timing is supporting evidence only; does not rule out real-time cloning)."
+                "Passed one-time challenge twist and acoustic liveness checks (timing is supporting evidence only)."
             )
 
         return VishingVerificationResult(

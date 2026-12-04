@@ -1,22 +1,22 @@
-# VoiceSentinel (v4.0)
+# VoiceSentinel (v5.0)
 
 [![CI](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-**Speaker-Attributed Instruction Integrity, Trusted Tool Registry, Executor-Side Token Attestation, Isolated Production vs Simulation Apps, Universal Route Authentication, and Decoded-Audio DoS Protection for Voice AI Agents.**
+**Durable Voice-Agent Authorization Firewall: Persistent Atomic `TokenLifecycleStore`, Strict `ToolRegistry` Argument Schemas, Human-Readable `TransactionConfirmation`, Attested Telephony Timing, and Session Trust Continuity.**
 
-> **Research Status Notice:** VoiceSentinel is an experimental voice-agent security research framework and middleware prototype, not a production-certified security appliance. Note: the PyPI name `voicesentinel` is occupied by an unrelated package; install from source or git.
+> **Research Status Notice:** VoiceSentinel is an experimental research middleware and security architecture prototype — not a production-certified enterprise security appliance. Note: the PyPI name `voicesentinel` is occupied by an unrelated package; install from source or git.
 
 ---
 
-## v4.0 Live Red-Team Remediation
+## v5.0 Enforcement Upgrades
 
-- **Complete Production vs Simulation Isolation**: Production `create_app()` has **zero `/api/sim/*` routes** and **zero pre-enrolled synthetic speakers**. Simulation and interactive demos run in an isolated `create_sim_app()` (`voicesentinel serve --sim`) with its own separate ephemeral keys — simulation tokens cannot authenticate against production `SecureToolExecutor`.
-- **Universal Route Auth, Channel Attestation & Minimal `/health`**: Every API and WebSocket route except a minimal `/health` (`{"status": "ok", "service": "voicesentinel", "version": "4.0.0"}`) requires valid `X-Admin-Token` or `X-Service-Token` credentials with granular RBAC permissions. `/api/analyze` supports server-enforced `channel_attestation_map` so callers cannot self-assert `direct_mic`.
-- **Production Mode Fail-Fast (`production_mode=True`)**: Refuses to start without persisted secrets (`VOICESENTINEL_TOKEN_SECRET`, `VOICESENTINEL_AUDIT_SECRET`, `VOICESENTINEL_VISHING_SECRET`), explicit admin/service tokens, and persistent non-`:memory:` DuckDB files.
-- **Resource & DoS Protections**: `load_audio` enforces `MAX_DECODED_SECONDS = 120.0` before buffer allocation (blocking compressed audio bombs); `VoiceActionGuard` prunes expired tokens and caps tracked tokens; `RateLimiter` evicts stale buckets and supports authenticated/proxy-safe keying across all routes; `GET /api/audit/verify` counts rows via SQL `COUNT(*)`.
-- **Dashboard XSS Hardening & Error Handling**: Escapes dynamic HTML/SVG strings in the simulation UI and maps malformed audio/inputs to HTTP `400`/`422` without tracebacks.
+- **Durable Persistent `TokenLifecycleStore` (`VS-31`)**: Authorization-token issuance, one-time atomic consumption, and revocation are persisted in a thread-locked DuckDB `authorization_tokens` table so state survives restarts and spans workers safely.
+- **Trusted Media Playback & Response-Onset Attestation (`VS-32`/`VS-33`)**: `POST /api/vishing/playback-complete` and `POST /api/vishing/response-onset` require `"telephony_media"` gateway permission and bind timestamps to `media_stream_id`; missing onset timestamps fall back to explicitly flagged `latency_advisory_only=True` timing.
+- **Strict `ToolRegistry` Schemas & Duplicate Rejection (`VS-34`)**: `ToolRegistry.register` rejects duplicate canonical names or alias collisions (`ValueError`); `validate_arguments` validates nesting depth, required/allowed keys, finite positive amounts, currency allowlists (`INR`/`USD`/`EUR`), and safe relative file paths (`INVALID_TOOL_ARGUMENTS`).
+- **Human-Readable `TransactionConfirmation`**: Every write/high-impact `PolicyDecision` renders a structured `TransactionConfirmation` bound to exact arguments (`arguments_hash`) and canonical action.
+- **Voice Session Trust Continuity (`VoiceSessionTrustTracker`)**: Monitors mid-session speaker switches, new participant arrivals, channel switches, and liveness drops across turns.
 
 ---
 
@@ -29,7 +29,6 @@ uv sync --frozen
 uv run pytest -v
 ```
 
-### CLI & Servers
 ```bash
 uv run voicesentinel benchmark
 uv run voicesentinel serve --port 8001        # Hardened production API

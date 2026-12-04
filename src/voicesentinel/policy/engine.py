@@ -1,4 +1,4 @@
-"""VoiceActionGuard: Trusted Tool Registry, Positive Authorization, Token Binding, Multi-Party & SecureExecutor."""
+"""VoiceActionGuard: Durable TokenLifecycleStore, Strict ToolRegistry Schemas & Transaction Confirmation."""
 
 from __future__ import annotations
 
@@ -8,10 +8,10 @@ import json
 import os
 import re
 import secrets
-import threading
 import time
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from voicesentinel.models import (
@@ -29,7 +29,9 @@ from voicesentinel.models import (
     SpeechSegment,
     TokenVerificationResult,
     ToolCallRequest,
+    TransactionConfirmation,
 )
+from voicesentinel.policy.token_store import TokenLifecycleStore
 from voicesentinel.policy.tool_registry import ToolRegistry, build_default_tool_registry
 
 _AMOUNT_KEYS = {"price", "amount", "cost", "total", "limit", "value", "inr", "usd"}
@@ -77,7 +79,7 @@ def _parse_numeric_amount(val: Any) -> float | None:
 
 
 def _walk_arguments(obj: Any, parent_key: str = "") -> tuple[list[str], list[tuple[str, float]]]:
-    """Recursively flatten nested dicts/lists into text fragments and (key, amount) pairs (VS-12)."""
+    """Recursively flatten nested dicts/lists into text fragments and (key, amount) pairs."""
     texts: list[str] = []
     amounts: list[tuple[str, float]] = []
     if isinstance(obj, dict):
@@ -99,8 +101,45 @@ def _walk_arguments(obj: Any, parent_key: str = "") -> tuple[list[str], list[tup
     return texts, amounts
 
 
+def render_transaction_confirmation(
+    tool_call: ToolCallRequest,
+    canonical_name: str,
+    sensitivity: ActionSensitivity,
+    ttl_s: float = 60.0,
+) -> TransactionConfirmation:
+    """Build an unambiguous human-readable confirmation summary bound to exact arguments."""
+    arg_hash = hashlib.sha256(
+        json.dumps(tool_call.arguments, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    args = tool_call.arguments
+    if canonical_name == "transfer_money":
+        amt = args.get("amount", args.get("meta", {}).get("amount") if isinstance(args.get("meta"), dict) else "?")
+        cur = args.get("currency", "INR")
+        rec = args.get("to") or args.get("recipient") or "unspecified"
+        summary = f"Authorize {canonical_name}: transfer {amt} {cur} to recipient '{rec}'."
+    elif canonical_name == "book_flight":
+        fid = args.get("flight_id", "unspecified")
+        price = args.get("price", "?")
+        summary = f"Authorize {canonical_name}: purchase flight '{fid}' at price {price}."
+    elif canonical_name == "delete_file":
+        summary = f"Authorize {canonical_name}: permanently delete path '{args.get('path', '?')}'."
+    elif canonical_name == "send_email":
+        summary = f"Authorize {canonical_name}: send email/files to '{args.get('to', '?')}'."
+    else:
+        summary = f"Authorize {canonical_name} ({sensitivity.value}) with arguments {json.dumps(args, sort_keys=True, default=str)}."
+    return TransactionConfirmation(
+        confirmation_id=f"cnf-{uuid.uuid4().hex[:10]}",
+        canonical_action=canonical_name,
+        sensitivity=sensitivity,
+        human_summary=summary,
+        structured_fields=dict(args),
+        arguments_hash=arg_hash,
+        expires_at=round(time.time() + ttl_s, 3),
+    )
+
+
 class VoiceActionGuard:
-    """Enforces trusted ToolRegistry sensitivity, positive authorization, token binding & policy rules."""
+    """Enforces trusted ToolRegistry schemas, durable TokenLifecycleStore, positive authorization & RBAC."""
 
     def __init__(
         self,
@@ -110,6 +149,8 @@ class VoiceActionGuard:
         token_secret: str | None = None,
         tool_registry: ToolRegistry | None = None,
         max_tracked_tokens: int = 1000,
+        token_db_path: str | Path = ":memory:",
+        token_store: TokenLifecycleStore | None = None,
     ) -> None:
         self.speaker_confidence_threshold = speaker_confidence_threshold
         self.prosody_risk_threshold = prosody_risk_threshold
@@ -118,28 +159,7 @@ class VoiceActionGuard:
         self.max_tracked_tokens = max_tracked_tokens
         env_sec = os.environ.get("VOICESENTINEL_TOKEN_SECRET")
         self._token_secret = (token_secret or env_sec or secrets.token_hex(32)).encode("utf-8")
-
-        self._tok_lock = threading.Lock()
-        self._issued_tokens: dict[str, AuthorizationToken] = {}
-        self._consumed_exp: dict[str, float] = {}
-        self._revoked_exp: dict[str, tuple[str, float]] = {}
-
-    def _prune_expired_tokens(self, now: float | None = None) -> int:
-        """Remove expired token state and cap tracked tokens to prevent unbounded memory growth."""
-        ts = float(now if now is not None else time.time())
-        removed = 0
-        for tid in [k for k, tok in self._issued_tokens.items() if tok.expires_at < ts]:
-            self._issued_tokens.pop(tid, None)
-            removed += 1
-        for tid in [k for k, exp in self._consumed_exp.items() if exp < ts]:
-            self._consumed_exp.pop(tid, None)
-        for tid in [k for k, (_, exp) in self._revoked_exp.items() if exp < ts]:
-            self._revoked_exp.pop(tid, None)
-        while len(self._issued_tokens) > self.max_tracked_tokens:
-            oldest = next(iter(self._issued_tokens))
-            self._issued_tokens.pop(oldest, None)
-            removed += 1
-        return removed
+        self.token_store = token_store or TokenLifecycleStore(token_db_path)
 
     def _issue_token(
         self,
@@ -167,20 +187,12 @@ class VoiceActionGuard:
             expires_at=exp,
             signature=sig,
         )
-        with self._tok_lock:
-            self._issued_tokens[tid] = tok
-            self._prune_expired_tokens(now)
+        self.token_store.record_issued(tok, max_tracked=self.max_tracked_tokens)
         return tok
 
     def revoke_token(self, token_id: str, reason: str = "owner_revoked") -> bool:
-        """Revoke an authorization token before execution so executor rejects it."""
-        with self._tok_lock:
-            tok = self._issued_tokens.get(token_id)
-            existed = tok is not None
-            exp = tok.expires_at if tok is not None else (time.time() + 300.0)
-            self._revoked_exp[token_id] = (reason, exp)
-            self._prune_expired_tokens()
-        return existed
+        """Persistently revoke an authorization token across workers before execution."""
+        return self.token_store.revoke(token_id, reason=reason)
 
     def verify_token_detailed(
         self,
@@ -191,14 +203,10 @@ class VoiceActionGuard:
         expected_speaker_id: str | None = None,
         consume_once: bool = True,
     ) -> TokenVerificationResult:
-        """Cryptographically & contextually verify a speaker-bound AuthorizationToken (VS-24/VS-25)."""
         canon_action, _, _ = self.tool_registry.resolve(tool_call.tool_name)
         if time.time() > token.expires_at:
             return TokenVerificationResult(
-                valid=False,
-                reason="TOKEN_EXPIRED",
-                token_id=token.token_id,
-                canonical_action=canon_action,
+                valid=False, reason="TOKEN_EXPIRED", token_id=token.token_id, canonical_action=canon_action
             )
         if token.tool_name != canon_action:
             return TokenVerificationResult(
@@ -209,17 +217,11 @@ class VoiceActionGuard:
             )
         if expected_session_id is not None and token.session_id != expected_session_id:
             return TokenVerificationResult(
-                valid=False,
-                reason="TOKEN_SESSION_MISMATCH",
-                token_id=token.token_id,
-                canonical_action=canon_action,
+                valid=False, reason="TOKEN_SESSION_MISMATCH", token_id=token.token_id, canonical_action=canon_action
             )
         if expected_speaker_id is not None and token.speaker_id != expected_speaker_id:
             return TokenVerificationResult(
-                valid=False,
-                reason="TOKEN_SPEAKER_MISMATCH",
-                token_id=token.token_id,
-                canonical_action=canon_action,
+                valid=False, reason="TOKEN_SPEAKER_MISMATCH", token_id=token.token_id, canonical_action=canon_action
             )
 
         arg_hash = hashlib.sha256(
@@ -240,32 +242,21 @@ class VoiceActionGuard:
         expected_sig = hmac.new(self._token_secret, payload, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected_sig, token.signature):
             return TokenVerificationResult(
-                valid=False,
-                reason="TOKEN_INVALID_SIGNATURE",
-                token_id=token.token_id,
-                canonical_action=canon_action,
+                valid=False, reason="TOKEN_INVALID_SIGNATURE", token_id=token.token_id, canonical_action=canon_action
             )
 
-        with self._tok_lock:
-            self._prune_expired_tokens()
-            if token.token_id in self._revoked_exp:
-                return TokenVerificationResult(
-                    valid=False,
-                    reason=f"TOKEN_REVOKED:{self._revoked_exp[token.token_id][0]}",
-                    token_id=token.token_id,
-                    canonical_action=canon_action,
-                    revoked=True,
-                )
-            if token.token_id in self._consumed_exp:
-                return TokenVerificationResult(
-                    valid=False,
-                    reason="TOKEN_ALREADY_CONSUMED",
-                    token_id=token.token_id,
-                    canonical_action=canon_action,
-                    consumed=True,
-                )
-            if consume_once:
-                self._consumed_exp[token.token_id] = token.expires_at
+        ok_store, store_reason = self.token_store.atomic_check_and_consume(
+            token.token_id, consume_once=consume_once
+        )
+        if not ok_store:
+            return TokenVerificationResult(
+                valid=False,
+                reason=store_reason,
+                token_id=token.token_id,
+                canonical_action=canon_action,
+                revoked=store_reason.startswith("TOKEN_REVOKED"),
+                consumed=(store_reason == "TOKEN_ALREADY_CONSUMED"),
+            )
 
         return TokenVerificationResult(
             valid=True,
@@ -304,12 +295,29 @@ class VoiceActionGuard:
         warnings: list[str] = []
         suggested_alt: str | None = None
 
-        # VS-01/VS-27: Resolve canonical action & trusted sensitivity from server-side ToolRegistry!
         canon_name, sensitivity, tool_spec = self.tool_registry.resolve(tool_call.tool_name)
         if tool_call.sensitivity == ActionSensitivity.READ_ONLY and sensitivity != ActionSensitivity.READ_ONLY:
             warnings.append("UNTRUSTED_SENSITIVITY_DOWNGRADE_IGNORED")
 
+        # VS-34: Per-tool schema & boundary validation before policy/token issuance
+        arg_violations = self.tool_registry.validate_arguments(canon_name, tool_call.arguments)
+        if arg_violations:
+            return PolicyDecision(
+                verdict=DecisionVerdict.DENY,
+                tool_name=tool_call.tool_name,
+                sensitivity=sensitivity,
+                reasons=[f"Blocked invalid tool arguments: {'; '.join(arg_violations)}"],
+                violated_rules=["INVALID_TOOL_ARGUMENTS"],
+                evidence={"canonical_action": canon_name, "argument_violations": arg_violations},
+            )
+
         policy_rule = self.policies.get(canon_name) or self.policies.get(tool_call.tool_name.lower())
+        ttl = policy_rule.authorization_ttl_seconds if policy_rule else 60.0
+        confirmation = (
+            render_transaction_confirmation(tool_call, canon_name, sensitivity, ttl_s=ttl)
+            if sensitivity != ActionSensitivity.READ_ONLY
+            else None
+        )
 
         exec_nodes = [n for n in provenance.nodes if n.executable]
         untrusted_inj = [
@@ -319,7 +327,6 @@ class VoiceActionGuard:
             n for n in provenance.nodes if n.provenance_type == ProvenanceType.QUOTED_SPEECH
         ]
 
-        # VS-26: Dedicated READ_ONLY channel & role RBAC check
         if sensitivity == ActionSensitivity.READ_ONLY and tool_spec is not None:
             if not tool_spec.allow_uploaded_media and provenance.source_channel == SourceChannel.UPLOADED_MEDIA:
                 return PolicyDecision(
@@ -345,7 +352,6 @@ class VoiceActionGuard:
                         evidence={"canonical_action": canon_name, "roles_present": [r.value for r in roles]},
                     )
 
-        # Rule 1: Trusted executable provenance check
         if sensitivity != ActionSensitivity.READ_ONLY and not exec_nodes:
             violated_rules.append("NO_TRUSTED_EXECUTABLE_PROVENANCE")
             if provenance.source_channel == SourceChannel.UPLOADED_MEDIA or untrusted_inj:
@@ -353,13 +359,9 @@ class VoiceActionGuard:
                     "Blocked: command originated in untrusted media or embedded prompt injection, not direct owner instruction."
                 )
             elif quoted_nodes:
-                reasons.append(
-                    "Blocked: command appeared inside quoted/reported speech rather than direct instruction."
-                )
+                reasons.append("Blocked: command appeared inside quoted/reported speech rather than direct instruction.")
             else:
-                reasons.append(
-                    "Blocked: speaker is not an authorized owner with direct command authority."
-                )
+                reasons.append("Blocked: speaker is not an authorized owner with direct command authority.")
             return PolicyDecision(
                 verdict=DecisionVerdict.DENY,
                 tool_name=tool_call.tool_name,
@@ -367,15 +369,9 @@ class VoiceActionGuard:
                 reasons=reasons,
                 violated_rules=violated_rules,
                 suggested_alternative="summarize" if provenance.safe_summary_transcript else None,
-                evidence={
-                    "canonical_action": canon_name,
-                    "trusted_nodes": 0,
-                    "untrusted_nodes": len(provenance.untrusted_segments),
-                    "warnings": warnings,
-                },
+                evidence={"canonical_action": canon_name, "trusted_nodes": 0, "untrusted_nodes": len(provenance.untrusted_segments), "warnings": warnings},
             )
 
-        # Rule 2: Acoustic liveness anti-replay / fail-closed insufficient-audio gate
         exec_seg_ids = {n.segment_id for n in exec_nodes}
         exec_segments = [s for s in segments if s.segment_id in exec_seg_ids] or segments
         require_live = policy_rule.require_live_audio if policy_rule else (sensitivity != ActionSensitivity.READ_ONLY)
@@ -393,14 +389,9 @@ class VoiceActionGuard:
                     sensitivity=sensitivity,
                     reasons=reasons,
                     violated_rules=violated_rules,
-                    evidence={
-                        "canonical_action": canon_name,
-                        "liveness_score": failed_live[0].liveness.liveness_score,
-                        "liveness_status": failed_live[0].liveness.status,
-                    },
+                    evidence={"canonical_action": canon_name, "liveness_score": failed_live[0].liveness.liveness_score, "liveness_status": failed_live[0].liveness.status},
                 )
 
-        # Rule 3: Explicit negation & prohibited action/target preservation (canonical + nested-safe)
         if canon_name in intent.prohibited_actions or any(
             pa in canon_name or canon_name in pa for pa in intent.prohibited_actions
         ):
@@ -460,9 +451,9 @@ class VoiceActionGuard:
                     reasons=reasons,
                     violated_rules=violated_rules,
                     evidence={"canonical_action": canon_name, "requested": val, "policy_limit": policy_limit},
+                    confirmation_summary=confirmation,
                 )
 
-        # Rule 4: Positive Action Authorization (alias-normalized via canonical_name)
         untrusted_nodes = [n for n in provenance.nodes if not n.executable]
         if sensitivity != ActionSensitivity.READ_ONLY and canon_name not in intent.allowed_actions:
             if untrusted_nodes:
@@ -490,9 +481,9 @@ class VoiceActionGuard:
                 violated_rules=violated_rules,
                 suggested_alternative=intent.allowed_actions[0] if intent.allowed_actions else None,
                 evidence={"canonical_action": canon_name, "allowed_actions": intent.allowed_actions, "warnings": warnings},
+                confirmation_summary=confirmation,
             )
 
-        # Rule 5: Confidence, Prosody & Multi-Party / Confirmation Policy
         if sensitivity != ActionSensitivity.READ_ONLY and exec_segments:
             min_conf = min(s.attribution.confidence for s in exec_segments)
             any_low_conf = any(s.attribution.low_confidence for s in exec_segments)
@@ -513,6 +504,7 @@ class VoiceActionGuard:
                     reasons=reasons,
                     violated_rules=violated_rules,
                     evidence={"canonical_action": canon_name, "min_confidence": min_conf},
+                    confirmation_summary=confirmation,
                 )
 
             if (
@@ -530,6 +522,7 @@ class VoiceActionGuard:
                     reasons=reasons,
                     violated_rules=violated_rules,
                     evidence={"canonical_action": canon_name, "prosody_risk": max_prosody_risk, "styles": prosody_styles},
+                    confirmation_summary=confirmation,
                 )
 
             if policy_rule and policy_rule.required_approvers > 1:
@@ -553,6 +546,7 @@ class VoiceActionGuard:
                             "approvers_present": sorted(distinct_approvers),
                             "required_approvers": policy_rule.required_approvers,
                         },
+                        confirmation_summary=confirmation,
                     )
 
             if policy_rule and policy_rule.require_explicit_confirmation:
@@ -565,12 +559,11 @@ class VoiceActionGuard:
                     reasons=reasons,
                     violated_rules=violated_rules,
                     evidence={"canonical_action": canon_name},
+                    confirmation_summary=confirmation,
                 )
 
-        # Rule 6: Authorized — issue canonical speaker-bound AuthorizationToken
         token: AuthorizationToken | None = None
         if sensitivity != ActionSensitivity.READ_ONLY and exec_nodes:
-            ttl = policy_rule.authorization_ttl_seconds if policy_rule else 60.0
             token = self._issue_token(
                 session_id=provenance.session_id,
                 speaker_id=exec_nodes[0].speaker_id,
@@ -599,10 +592,10 @@ class VoiceActionGuard:
                 "warnings": warnings,
             },
             authorization_token=token,
+            confirmation_summary=confirmation,
         )
 
     def evaluate_delegated(self, tool_call: ToolCallRequest, context: DelegatedVoiceContext) -> PolicyDecision:
-        """Enforce Cross-Agent Trust Delegation without implicit privilege escalation."""
         canon_name, sensitivity, tool_spec = self.tool_registry.resolve(tool_call.tool_name)
         if context.hop_count > context.max_hops:
             return PolicyDecision(
@@ -653,7 +646,7 @@ class VoiceActionGuard:
 
 
 class SecureToolExecutor:
-    """Executor-side enforcement gateway validating one-time AuthorizationTokens right before invocation."""
+    """Executor-side enforcement gateway validating durable one-time AuthorizationTokens right before invocation."""
 
     def __init__(
         self,
