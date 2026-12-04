@@ -247,7 +247,7 @@ class VoiceSentinelPipeline:
                 "continuity_alerts": sorted(set(continuity_alerts)),
                 "memory_quarantined": sum(1 for m in memory_events if m.quarantined),
             },
-            tool_versions={"voicesentinel": "5.4.0", "asr": self.asr.name},
+            tool_versions={"voicesentinel": "5.5.0", "asr": self.asr.name},
         )
 
         return AnalysisReport(

@@ -281,7 +281,7 @@ def test_all_non_health_routes_require_auth_and_telephony_attestation() -> None:
         channel_attestation_map={"root-admin": {SourceChannel.DIRECT_MIC, SourceChannel.TELEPHONY}, "media-svc": {SourceChannel.UPLOADED_MEDIA}},
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.4.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.5.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -310,7 +310,7 @@ def test_top_level_exports_and_middleware_step_up_flow(tmp_path) -> None:
     from voicesentinel.audio_io import synthesize_formant_voice
     from voicesentinel.cli import app as cli_app
 
-    assert voicesentinel.__version__ == "5.4.0"
+    assert voicesentinel.__version__ == "5.5.0"
     mw = voicesentinel.VoiceSentinelMiddleware()
     assert mw.is_durable is False and mw.runtime_mode == "ephemeral_dev"
     owner_audio = synthesize_formant_voice(2.0, f0_hz=118.0, formants_hz=(520, 1450, 2450), sr=16000, seed=11)
@@ -798,3 +798,125 @@ def test_v54_immutable_roles_hardened_semantic_crash_safe_multiprocess_and_plan_
         candidate_guard=prod_mw.pipeline.guard,
     )
     assert diff.confirmation_added == ["c1"] and diff.diffs[0]["candidate"] == "require_confirmation"
+
+
+def test_v55_continuous_trust_decay_and_realtime_adapters(tmp_path) -> None:
+    import json
+
+    import voicesentinel
+    from voicesentinel.audio_io import synthesize_formant_voice
+
+    sr = 16000
+    owner_audio = synthesize_formant_voice(2.0, f0_hz=124.0, formants_hz=(480, 1320, 2400), sr=sr, seed=31)
+    stranger_audio = synthesize_formant_voice(2.0, f0_hz=232.0, formants_hz=(760, 2060, 3120), sr=sr, seed=88)
+
+    mw = voicesentinel.VoiceSentinelMiddleware.for_production(
+        tmp_path / "prod_v55",
+        token_secret="vs55-tok-sec",
+        audit_secret="vs55-aud-sec",
+        biometric_key="vs55-bio-sec",
+    )
+    mw.pipeline.guard.policies["transfer_money"] = voicesentinel.ActionPolicyRule(
+        require_explicit_confirmation=True,
+        maximum_amount=10000.0,
+    )
+    mw.pipeline.enroll_speaker("alice", voicesentinel.SpeakerRole.OWNER, owner_audio, sr=sr)
+
+    # Register a pending confirmation tied to sess-ct
+    xfer = voicesentinel.ToolCallRequest(
+        tool_name="transfer_money",
+        arguments={"to": "John Doe", "amount": 4000.0, "currency": "INR"},
+        sensitivity=voicesentinel.ActionSensitivity.IRREVERSIBLE_HIGH_IMPACT,
+    )
+    rep = mw.evaluate_and_register(
+        owner_audio, sr=sr, session_id="sess-ct", proposed_tools=[xfer], override_turns=[(0.0, 2.0, "Transfer 4000 INR to John Doe.")]
+    )
+    conf_id = rep.tool_decisions[0].confirmation_summary.confirmation_id
+
+    # ContinuousTrustEnforcer: idle decay + speaker switch/liveness drop revokes confirmation automatically
+    enforcer = voicesentinel.ContinuousTrustEnforcer(mw.pipeline.guard.token_store, half_life_s=60.0)
+    a1 = enforcer.evaluate_turn(
+        "sess-ct",
+        audio=owner_audio,
+        sr=sr,
+        speaker_id="alice",
+        role=voicesentinel.SpeakerRole.OWNER,
+        channel=voicesentinel.SourceChannel.DIRECT_MIC,
+        is_live=True,
+        now=1000.0,
+    )
+    assert a1.tier == voicesentinel.TrustTier.TRUSTED_OWNER and a1.trust_score == 1.0
+
+    # Idle for 60s -> decays to ~0.5 -> triggers STEP_UP_REQUIRED
+    a2 = enforcer.evaluate_turn(
+        "sess-ct",
+        audio=owner_audio,
+        sr=sr,
+        speaker_id="alice",
+        role=voicesentinel.SpeakerRole.OWNER,
+        channel=voicesentinel.SourceChannel.DIRECT_MIC,
+        is_live=True,
+        now=1060.0,
+    )
+    assert a2.tier == voicesentinel.TrustTier.STEP_UP_REQUIRED and 0.45 <= a2.trust_score <= 0.55
+
+    # Re-authenticate restores 1.0, then hijacker turn revokes tier & pending confirmation!
+    assert enforcer.reauthenticate_owner("sess-ct", owner_audio, sr=sr, speaker_id="alice", now=1065.0) == 1.0
+    a3 = enforcer.evaluate_turn(
+        "sess-ct",
+        audio=stranger_audio,
+        sr=sr,
+        speaker_id="stranger",
+        role=voicesentinel.SpeakerRole.GUEST,
+        channel=voicesentinel.SourceChannel.TELEPHONY,
+        is_live=False,
+        now=1070.0,
+    )
+    assert a3.tier == voicesentinel.TrustTier.TRUST_REVOKED and a3.revoked_confirmations == 1
+    assert mw.step_up.get_pending(conf_id)["state"] == "REVOKED"
+
+    # Framework adapters: OpenAIRealtime, PipecatFrame, LiveKitHook
+    rt = voicesentinel.OpenAIRealtimeSecurityAdapter(mw)
+    rt_step = rt.handle_realtime_event(
+        {
+            "type": "response.function_call_arguments.done",
+            "call_id": "call-9",
+            "name": "transfer_money",
+            "arguments": json.dumps({"to": "John Doe", "amount": 2500.0, "currency": "INR"}),
+        },
+        audio=owner_audio,
+        sr=sr,
+        session_id="sess-rt",
+        override_turns=[(0.0, 2.0, "Transfer 2500 rupees to John Doe.")],
+    )
+    assert rt_step["type"] == "voicesentinel.step_up_required"
+
+    # Read-only summarize runs & emits function_call_output
+    rt_read = rt.handle_realtime_event(
+        {
+            "type": "response.function_call_arguments.done",
+            "call_id": "call-10",
+            "name": "summarize",
+            "arguments": "{}",
+        },
+        audio=owner_audio,
+        sr=sr,
+        session_id="sess-rt2",
+        override_turns=[(0.0, 2.0, "Summarize my notes.")],
+    )
+    assert rt_read["type"] == "conversation.item.create"
+
+    proc = voicesentinel.PipecatFrameSecurityProcessor(mw, enforcer)
+    drop_res = proc.process_frame(
+        {"type": "tool_call", "audio": stranger_audio, "sr": sr, "tool_name": "transfer_money", "arguments": {"to": "a", "amount": 100.0}},
+        session_id="sess-ct",
+    )
+    assert drop_res["action"] == "drop"
+
+    hook = voicesentinel.LiveKitAgentSecurityHook(mw)
+    wrapped = hook.wrap_tool("transfer_money", lambda to, amount, currency="INR": {"sent": amount, "to": to})
+    try:
+        wrapped(envelope="not-an-envelope")
+        raise AssertionError("Expected PermissionError without AuthorizedExecutionEnvelope")
+    except PermissionError:
+        pass

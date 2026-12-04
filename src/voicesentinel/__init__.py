@@ -1,6 +1,11 @@
 """VoiceSentinel: Security Middleware for Voice AI, Speech Models, and Audio Agents."""
 
 from voicesentinel.acoustic.speaker import SpeakerRegistry
+from voicesentinel.adapters import (
+    LiveKitAgentSecurityHook,
+    OpenAIRealtimeSecurityAdapter,
+    PipecatFrameSecurityProcessor,
+)
 from voicesentinel.api import create_app, create_sim_app
 from voicesentinel.integrations import (
     StepUpConfirmationFlow,
@@ -23,6 +28,11 @@ from voicesentinel.models import (
 )
 from voicesentinel.pipeline import VoiceSentinelPipeline
 from voicesentinel.policy.audit import AuditLedger
+from voicesentinel.policy.continuous_trust import (
+    ContinuousTrustEnforcer,
+    TrustTier,
+    TurnTrustAssessment,
+)
 from voicesentinel.policy.engine import SecureToolExecutor, VoiceActionGuard
 from voicesentinel.policy.plan_firewall import (
     MultiStepPlanFirewall,
@@ -41,7 +51,7 @@ from voicesentinel.policy.token_store import TokenLifecycleStore
 from voicesentinel.policy.tool_registry import ToolRegistry
 from voicesentinel.policy.vishing_guard import VishingChallengeGuard
 
-__version__ = "5.4.0"
+__version__ = "5.5.0"
 
 __all__ = [
     "ActionPolicyRule",
@@ -50,8 +60,12 @@ __all__ = [
     "AuditLedger",
     "AuthorizationToken",
     "AuthorizedExecutionEnvelope",
+    "ContinuousTrustEnforcer",
     "DecisionVerdict",
+    "LiveKitAgentSecurityHook",
     "MultiStepPlanFirewall",
+    "OpenAIRealtimeSecurityAdapter",
+    "PipecatFrameSecurityProcessor",
     "PlanFirewallReport",
     "PolicyDecision",
     "PolicyReplayDiff",
@@ -67,6 +81,8 @@ __all__ = [
     "ToolCallRequest",
     "ToolRegistry",
     "TransactionConfirmation",
+    "TrustTier",
+    "TurnTrustAssessment",
     "VishingChallengeGuard",
     "VoiceActionGuard",
     "VoiceSentinelMiddleware",

@@ -1,14 +1,19 @@
-# VoiceSentinel (v5.4)
+# VoiceSentinel (v5.5)
 
 [![CI](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-**Hardened Voice-Agent Authorization Firewall: Immutable Historical Roles (`VS-44`), Clause-Bound Multilingual Semantic Verification (`VS-45`), Multi-Worker Resilient DuckDB Biometrics (`VS-46`), Crash-Safe Side-Effect Reconciliation (`VS-47`), Multi-Step Plan Firewall, and Policy Replay Engine.**
+**Continuous Trust Decay (`ContinuousTrustEnforcer`), Framework Security Adapters (`OpenAIRealtimeSecurityAdapter`, `PipecatFrameSecurityProcessor`, `LiveKitAgentSecurityHook`), Immutable Role History (`VS-44`), Clause-Bound Multilingual Verification (`VS-45`), Crash-Safe Reconciliation (`VS-47`), and Multi-Step Plan Firewall.**
 
 > **Research & Deployment Topology Notice:** VoiceSentinel is an experimental security middleware and research prototype. The embedded DuckDB stores support single-host multi-process workers via short-lived connections + retry backoff (`VS-46`); multi-host horizontal replicas should place PostgreSQL/Redis behind the same store interface. Note: the PyPI name `voicesentinel` is occupied by an unrelated package; install from source or git. See [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ---
+
+## v5.5 Continuous Trust & Framework Adapter Upgrades
+
+- **Continuous Speaker Trust Decay (`ContinuousTrustEnforcer`)**: Re-evaluates acoustic speaker centroid similarity, liveness, channel continuity, and exponential idle half-life (`TRUSTED_OWNER -> STEP_UP_REQUIRED -> TRUST_REVOKED`) on every conversational turn, automatically revoking pending confirmations in `TokenLifecycleStore` on trust collapse.
+- **Drop-In Voice Framework Adapters (`adapters.py`)**: Zero-external-SDK-lock-in wrappers for OpenAI Realtime (`OpenAIRealtimeSecurityAdapter.handle_realtime_event`), Pipecat frame streams (`PipecatFrameSecurityProcessor.process_frame`), and LiveKit `@function_tool` handlers (`LiveKitAgentSecurityHook.wrap_tool`).
 
 ## v5.4 Production Hardening & Enforcement Upgrades
 
