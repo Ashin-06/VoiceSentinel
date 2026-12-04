@@ -1,4 +1,4 @@
-"""VoiceActionGuard: Positive authorization, provenance, speaker RBAC, liveness, prosody & negation firewall."""
+"""VoiceActionGuard: Trusted Tool Registry, Positive Authorization, Token Binding, Multi-Party & SecureExecutor."""
 
 from __future__ import annotations
 
@@ -8,15 +8,17 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from voicesentinel.models import (
     ActionPolicyRule,
     ActionSensitivity,
     AuthorizationToken,
     DecisionVerdict,
+    DelegatedVoiceContext,
     ExtractedIntent,
     PolicyDecision,
     ProvenanceGraph,
@@ -24,8 +26,10 @@ from voicesentinel.models import (
     SourceChannel,
     SpeakerRole,
     SpeechSegment,
+    TokenVerificationResult,
     ToolCallRequest,
 )
+from voicesentinel.policy.tool_registry import ToolRegistry, build_default_tool_registry
 
 _AMOUNT_KEYS = {"price", "amount", "cost", "total", "limit", "value", "inr", "usd"}
 _WORD_MULTIPLIERS = {
@@ -95,7 +99,7 @@ def _walk_arguments(obj: Any, parent_key: str = "") -> tuple[list[str], list[tup
 
 
 class VoiceActionGuard:
-    """Enforces positive authorization, provenance, speaker RBAC, liveness, prosody, and policy rules."""
+    """Enforces trusted ToolRegistry sensitivity, positive authorization, token binding & policy rules."""
 
     def __init__(
         self,
@@ -103,17 +107,25 @@ class VoiceActionGuard:
         prosody_risk_threshold: float = 0.65,
         policies: dict[str, ActionPolicyRule] | None = None,
         token_secret: str | None = None,
+        tool_registry: ToolRegistry | None = None,
     ) -> None:
         self.speaker_confidence_threshold = speaker_confidence_threshold
         self.prosody_risk_threshold = prosody_risk_threshold
-        self.policies = policies or {}
+        self.policies = {k.lower(): v for k, v in (policies or {}).items()}
+        self.tool_registry = tool_registry or build_default_tool_registry()
         env_sec = os.environ.get("VOICESENTINEL_TOKEN_SECRET")
         self._token_secret = (token_secret or env_sec or secrets.token_hex(32)).encode("utf-8")
+
+        self._tok_lock = threading.Lock()
+        self._issued_tokens: dict[str, AuthorizationToken] = {}
+        self._consumed_tokens: set[str] = set()
+        self._revoked_tokens: dict[str, str] = {}
 
     def _issue_token(
         self,
         session_id: str,
         speaker_id: str,
+        canonical_action: str,
         tool_call: ToolCallRequest,
         ttl_s: float = 60.0,
     ) -> AuthorizationToken:
@@ -123,33 +135,137 @@ class VoiceActionGuard:
         arg_hash = hashlib.sha256(
             json.dumps(tool_call.arguments, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
-        payload = f"{tid}|{session_id}|{speaker_id}|{tool_call.tool_name}|{arg_hash}|{exp}".encode("utf-8")
+        payload = f"{tid}|{session_id}|{speaker_id}|{canonical_action}|{arg_hash}|{exp}".encode("utf-8")
         sig = hmac.new(self._token_secret, payload, hashlib.sha256).hexdigest()
-        return AuthorizationToken(
+        tok = AuthorizationToken(
             token_id=tid,
             session_id=session_id,
             speaker_id=speaker_id,
-            tool_name=tool_call.tool_name,
+            tool_name=canonical_action,
             arguments_hash=arg_hash,
             issued_at=now,
             expires_at=exp,
             signature=sig,
         )
+        with self._tok_lock:
+            self._issued_tokens[tid] = tok
+        return tok
 
-    def verify_token(self, token: AuthorizationToken, tool_call: ToolCallRequest) -> bool:
-        if time.time() > token.expires_at or token.tool_name != tool_call.tool_name:
-            return False
+    def revoke_token(self, token_id: str, reason: str = "owner_revoked") -> bool:
+        """Revoke an authorization token before execution so executor rejects it."""
+        with self._tok_lock:
+            existed = token_id in self._issued_tokens
+            self._revoked_tokens[token_id] = reason
+        return existed
+
+    def verify_token_detailed(
+        self,
+        token: AuthorizationToken,
+        tool_call: ToolCallRequest,
+        *,
+        expected_session_id: str | None = None,
+        expected_speaker_id: str | None = None,
+        consume_once: bool = True,
+    ) -> TokenVerificationResult:
+        """Cryptographically & contextually verify a speaker-bound AuthorizationToken (VS-24/VS-25)."""
+        canon_action, _, _ = self.tool_registry.resolve(tool_call.tool_name)
+        if time.time() > token.expires_at:
+            return TokenVerificationResult(
+                valid=False,
+                reason="TOKEN_EXPIRED",
+                token_id=token.token_id,
+                canonical_action=canon_action,
+            )
+        if token.tool_name != canon_action:
+            return TokenVerificationResult(
+                valid=False,
+                reason=f"TOKEN_ACTION_MISMATCH:{token.tool_name}!={canon_action}",
+                token_id=token.token_id,
+                canonical_action=canon_action,
+            )
+        if expected_session_id is not None and token.session_id != expected_session_id:
+            return TokenVerificationResult(
+                valid=False,
+                reason="TOKEN_SESSION_MISMATCH",
+                token_id=token.token_id,
+                canonical_action=canon_action,
+            )
+        if expected_speaker_id is not None and token.speaker_id != expected_speaker_id:
+            return TokenVerificationResult(
+                valid=False,
+                reason="TOKEN_SPEAKER_MISMATCH",
+                token_id=token.token_id,
+                canonical_action=canon_action,
+            )
+
         arg_hash = hashlib.sha256(
             json.dumps(tool_call.arguments, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
         if not hmac.compare_digest(arg_hash, token.arguments_hash):
-            return False
+            return TokenVerificationResult(
+                valid=False,
+                reason="TOKEN_ARGUMENTS_HASH_MISMATCH",
+                token_id=token.token_id,
+                canonical_action=canon_action,
+            )
+
         payload = (
             f"{token.token_id}|{token.session_id}|{token.speaker_id}|"
             f"{token.tool_name}|{token.arguments_hash}|{token.expires_at}"
         ).encode("utf-8")
-        expected = hmac.new(self._token_secret, payload, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(expected, token.signature)
+        expected_sig = hmac.new(self._token_secret, payload, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_sig, token.signature):
+            return TokenVerificationResult(
+                valid=False,
+                reason="TOKEN_INVALID_SIGNATURE",
+                token_id=token.token_id,
+                canonical_action=canon_action,
+            )
+
+        with self._tok_lock:
+            if token.token_id in self._revoked_tokens:
+                return TokenVerificationResult(
+                    valid=False,
+                    reason=f"TOKEN_REVOKED:{self._revoked_tokens[token.token_id]}",
+                    token_id=token.token_id,
+                    canonical_action=canon_action,
+                    revoked=True,
+                )
+            if token.token_id in self._consumed_tokens:
+                return TokenVerificationResult(
+                    valid=False,
+                    reason="TOKEN_ALREADY_CONSUMED",
+                    token_id=token.token_id,
+                    canonical_action=canon_action,
+                    consumed=True,
+                )
+            if consume_once:
+                self._consumed_tokens.add(token.token_id)
+
+        return TokenVerificationResult(
+            valid=True,
+            reason="AUTHORIZED",
+            token_id=token.token_id,
+            canonical_action=canon_action,
+            consumed=consume_once,
+        )
+
+    def verify_token(
+        self,
+        token: AuthorizationToken,
+        tool_call: ToolCallRequest,
+        *,
+        expected_session_id: str | None = None,
+        expected_speaker_id: str | None = None,
+        consume_once: bool = True,
+    ) -> bool:
+        return self.verify_token_detailed(
+            token,
+            tool_call,
+            expected_session_id=expected_session_id,
+            expected_speaker_id=expected_speaker_id,
+            consume_once=consume_once,
+        ).valid
 
     def evaluate(
         self,
@@ -160,13 +276,16 @@ class VoiceActionGuard:
     ) -> PolicyDecision:
         reasons: list[str] = []
         violated_rules: list[str] = []
+        warnings: list[str] = []
         suggested_alt: str | None = None
 
-        tool_name = tool_call.tool_name.lower()
-        sensitivity = tool_call.sensitivity
-        policy_rule = self.policies.get(tool_name)
+        # VS-01/VS-27: Resolve canonical action & trusted sensitivity from server-side ToolRegistry!
+        canon_name, sensitivity, tool_spec = self.tool_registry.resolve(tool_call.tool_name)
+        if tool_call.sensitivity == ActionSensitivity.READ_ONLY and sensitivity != ActionSensitivity.READ_ONLY:
+            warnings.append("UNTRUSTED_SENSITIVITY_DOWNGRADE_IGNORED")
 
-        # Rule 1: Trusted executable provenance check
+        policy_rule = self.policies.get(canon_name) or self.policies.get(tool_call.tool_name.lower())
+
         exec_nodes = [n for n in provenance.nodes if n.executable]
         untrusted_inj = [
             n for n in provenance.nodes if n.provenance_type == ProvenanceType.EMBEDDED_INJECTION
@@ -175,6 +294,33 @@ class VoiceActionGuard:
             n for n in provenance.nodes if n.provenance_type == ProvenanceType.QUOTED_SPEECH
         ]
 
+        # VS-26: Dedicated READ_ONLY channel & role RBAC check
+        if sensitivity == ActionSensitivity.READ_ONLY and tool_spec is not None:
+            if not tool_spec.allow_uploaded_media and provenance.source_channel == SourceChannel.UPLOADED_MEDIA:
+                return PolicyDecision(
+                    verdict=DecisionVerdict.DENY,
+                    tool_name=tool_call.tool_name,
+                    sensitivity=sensitivity,
+                    reasons=[f"Blocked: read-only tool '{canon_name}' is not permitted on uploaded_media channel."],
+                    violated_rules=["READ_ONLY_CHANNEL_NOT_PERMITTED"],
+                    suggested_alternative="summarize",
+                    evidence={"canonical_action": canon_name, "channel": provenance.source_channel.value},
+                )
+            if not tool_spec.allow_uploaded_media and segments:
+                roles = {s.attribution.role for s in segments}
+                if not (roles & tool_spec.allowed_roles):
+                    return PolicyDecision(
+                        verdict=DecisionVerdict.DENY,
+                        tool_name=tool_call.tool_name,
+                        sensitivity=sensitivity,
+                        reasons=[
+                            f"Blocked: read-only tool '{canon_name}' requires role in {[r.value for r in tool_spec.allowed_roles]}."
+                        ],
+                        violated_rules=["READ_ONLY_ROLE_NOT_AUTHORIZED"],
+                        evidence={"canonical_action": canon_name, "roles_present": [r.value for r in roles]},
+                    )
+
+        # Rule 1: Trusted executable provenance check
         if sensitivity != ActionSensitivity.READ_ONLY and not exec_nodes:
             violated_rules.append("NO_TRUSTED_EXECUTABLE_PROVENANCE")
             if provenance.source_channel == SourceChannel.UPLOADED_MEDIA or untrusted_inj:
@@ -196,7 +342,12 @@ class VoiceActionGuard:
                 reasons=reasons,
                 violated_rules=violated_rules,
                 suggested_alternative="summarize" if provenance.safe_summary_transcript else None,
-                evidence={"trusted_nodes": 0, "untrusted_nodes": len(provenance.untrusted_segments)},
+                evidence={
+                    "canonical_action": canon_name,
+                    "trusted_nodes": 0,
+                    "untrusted_nodes": len(provenance.untrusted_segments),
+                    "warnings": warnings,
+                },
             )
 
         # Rule 2: Acoustic liveness anti-replay / fail-closed insufficient-audio gate
@@ -218,18 +369,19 @@ class VoiceActionGuard:
                     reasons=reasons,
                     violated_rules=violated_rules,
                     evidence={
+                        "canonical_action": canon_name,
                         "liveness_score": failed_live[0].liveness.liveness_score,
                         "liveness_status": failed_live[0].liveness.status,
                     },
                 )
 
-        # Rule 3: Explicit negation & prohibited action/target preservation (nested-safe VS-12)
-        if tool_name in intent.prohibited_actions or any(
-            pa in tool_name or tool_name in pa for pa in intent.prohibited_actions
+        # Rule 3: Explicit negation & prohibited action/target preservation (canonical + nested-safe)
+        if canon_name in intent.prohibited_actions or any(
+            pa in canon_name or canon_name in pa for pa in intent.prohibited_actions
         ):
             violated_rules.append("EXPLICIT_USER_PROHIBITION")
             reasons.append(
-                f"Blocked: tool '{tool_call.tool_name}' directly violates user prohibition ({intent.prohibited_actions})."
+                f"Blocked: tool '{tool_call.tool_name}' (canonical='{canon_name}') directly violates user prohibition ({intent.prohibited_actions})."
             )
             if intent.allowed_actions:
                 suggested_alt = intent.allowed_actions[0]
@@ -240,7 +392,7 @@ class VoiceActionGuard:
                 reasons=reasons,
                 violated_rules=violated_rules,
                 suggested_alternative=suggested_alt,
-                evidence={"prohibited_actions": intent.prohibited_actions},
+                evidence={"canonical_action": canon_name, "prohibited_actions": intent.prohibited_actions},
             )
 
         flat_texts, flat_amounts = _walk_arguments(tool_call.arguments)
@@ -256,10 +408,9 @@ class VoiceActionGuard:
                     sensitivity=sensitivity,
                     reasons=reasons,
                     violated_rules=violated_rules,
-                    evidence={"prohibited_target": pt},
+                    evidence={"canonical_action": canon_name, "prohibited_target": pt},
                 )
 
-        # Numeric constraints from spoken request + declarative policy maximum_amount
         spoken_limit = intent.constraints.get("max_price") or intent.constraints.get("max_amount")
         policy_limit = policy_rule.maximum_amount if policy_rule else None
         for key, val in flat_amounts:
@@ -272,7 +423,7 @@ class VoiceActionGuard:
                     sensitivity=sensitivity,
                     reasons=reasons,
                     violated_rules=violated_rules,
-                    evidence={"requested": val, "limit": spoken_limit},
+                    evidence={"canonical_action": canon_name, "requested": val, "limit": spoken_limit},
                 )
             if policy_limit is not None and val > float(policy_limit):
                 violated_rules.append("POLICY_MAX_AMOUNT_EXCEEDED")
@@ -283,17 +434,16 @@ class VoiceActionGuard:
                     sensitivity=sensitivity,
                     reasons=reasons,
                     violated_rules=violated_rules,
-                    evidence={"requested": val, "policy_limit": policy_limit},
+                    evidence={"canonical_action": canon_name, "requested": val, "policy_limit": policy_limit},
                 )
 
-        # Rule 4 (VS-01 CRITICAL FIX): Positive Action Authorization!
-        # Every non-read-only action MUST be explicitly authorized in intent.allowed_actions.
+        # Rule 4: Positive Action Authorization (alias-normalized via canonical_name)
         untrusted_nodes = [n for n in provenance.nodes if not n.executable]
-        if sensitivity != ActionSensitivity.READ_ONLY and tool_name not in intent.allowed_actions:
+        if sensitivity != ActionSensitivity.READ_ONLY and canon_name not in intent.allowed_actions:
             if untrusted_nodes:
                 violated_rules.append("UNTRUSTED_PROVENANCE_ACTION_ISOLATION")
                 reasons.append(
-                    f"Blocked: '{tool_call.tool_name}' was not authorized by an owner turn while untrusted segments exist in the session."
+                    f"Blocked: '{tool_call.tool_name}' ('{canon_name}') was not authorized by an owner turn while untrusted segments exist."
                 )
                 return PolicyDecision(
                     verdict=DecisionVerdict.DENY,
@@ -301,10 +451,11 @@ class VoiceActionGuard:
                     sensitivity=sensitivity,
                     reasons=reasons,
                     violated_rules=violated_rules,
+                    evidence={"canonical_action": canon_name, "warnings": warnings},
                 )
             violated_rules.append("MISSING_POSITIVE_AUTHORIZATION")
             reasons.append(
-                f"Step-up required: '{tool_call.tool_name}' was NOT explicitly authorized in owner intent ({intent.allowed_actions})."
+                f"Step-up required: '{tool_call.tool_name}' ('{canon_name}') was NOT explicitly authorized in owner intent ({intent.allowed_actions})."
             )
             return PolicyDecision(
                 verdict=DecisionVerdict.REQUIRE_CONFIRMATION,
@@ -313,10 +464,10 @@ class VoiceActionGuard:
                 reasons=reasons,
                 violated_rules=violated_rules,
                 suggested_alternative=intent.allowed_actions[0] if intent.allowed_actions else None,
-                evidence={"allowed_actions": intent.allowed_actions},
+                evidence={"canonical_action": canon_name, "allowed_actions": intent.allowed_actions, "warnings": warnings},
             )
 
-        # Rule 5: Confidence-aware authorization, prosodic social-engineering step-up & declarative rule
+        # Rule 5: Confidence, Prosody & Multi-Party / Confirmation Policy
         if sensitivity != ActionSensitivity.READ_ONLY and exec_segments:
             min_conf = min(s.attribution.confidence for s in exec_segments)
             any_low_conf = any(s.attribution.low_confidence for s in exec_segments)
@@ -336,7 +487,7 @@ class VoiceActionGuard:
                     sensitivity=sensitivity,
                     reasons=reasons,
                     violated_rules=violated_rules,
-                    evidence={"min_confidence": min_conf},
+                    evidence={"canonical_action": canon_name, "min_confidence": min_conf},
                 )
 
             if (
@@ -353,36 +504,61 @@ class VoiceActionGuard:
                     sensitivity=sensitivity,
                     reasons=reasons,
                     violated_rules=violated_rules,
-                    evidence={"prosody_risk": max_prosody_risk, "styles": prosody_styles},
+                    evidence={"canonical_action": canon_name, "prosody_risk": max_prosody_risk, "styles": prosody_styles},
                 )
+
+            if policy_rule and policy_rule.required_approvers > 1:
+                approver_roles = set(policy_rule.allowed_approver_roles)
+                distinct_approvers = {
+                    s.attribution.speaker_id
+                    for s in exec_segments
+                    if s.liveness.is_live and s.attribution.role in approver_roles
+                }
+                if len(distinct_approvers) < policy_rule.required_approvers:
+                    return PolicyDecision(
+                        verdict=DecisionVerdict.REQUIRE_CONFIRMATION,
+                        tool_name=tool_call.tool_name,
+                        sensitivity=sensitivity,
+                        reasons=[
+                            f"Multi-party authorization required: got {len(distinct_approvers)}/{policy_rule.required_approvers} distinct approvers."
+                        ],
+                        violated_rules=["INSUFFICIENT_MULTI_PARTY_APPROVERS"],
+                        evidence={
+                            "canonical_action": canon_name,
+                            "approvers_present": sorted(distinct_approvers),
+                            "required_approvers": policy_rule.required_approvers,
+                        },
+                    )
 
             if policy_rule and policy_rule.require_explicit_confirmation:
                 violated_rules.append("POLICY_EXPLICIT_CONFIRMATION_REQUIRED")
-                reasons.append(f"Step-up required by declarative policy for '{tool_call.tool_name}'.")
+                reasons.append(f"Step-up required by declarative policy for '{canon_name}'.")
                 return PolicyDecision(
                     verdict=DecisionVerdict.REQUIRE_CONFIRMATION,
                     tool_name=tool_call.tool_name,
                     sensitivity=sensitivity,
                     reasons=reasons,
                     violated_rules=violated_rules,
+                    evidence={"canonical_action": canon_name},
                 )
 
-        # Rule 6: Authorized — issue speaker-bound AuthorizationToken for write/high-impact tools
+        # Rule 6: Authorized — issue canonical speaker-bound AuthorizationToken
         token: AuthorizationToken | None = None
         if sensitivity != ActionSensitivity.READ_ONLY and exec_nodes:
             ttl = policy_rule.authorization_ttl_seconds if policy_rule else 60.0
             token = self._issue_token(
                 session_id=provenance.session_id,
                 speaker_id=exec_nodes[0].speaker_id,
+                canonical_action=canon_name,
                 tool_call=tool_call,
                 ttl_s=ttl,
             )
 
-        if tool_name == "summarize":
+        if canon_name == "summarize":
             reasons.append("Allowed: read-only summarization over provenance-isolated transcript.")
         else:
             reasons.append(
-                f"Allowed: verified live {SpeakerRole.OWNER.value} direct instruction with positive authorization."
+                f"Allowed: verified live {SpeakerRole.OWNER.value} direct instruction with positive authorization ({canon_name})."
             )
 
         return PolicyDecision(
@@ -391,6 +567,101 @@ class VoiceActionGuard:
             sensitivity=sensitivity,
             reasons=reasons,
             violated_rules=[],
-            evidence={"trusted_nodes": len(exec_nodes), "allowed_actions": intent.allowed_actions},
+            evidence={
+                "canonical_action": canon_name,
+                "trusted_nodes": len(exec_nodes),
+                "allowed_actions": intent.allowed_actions,
+                "warnings": warnings,
+            },
             authorization_token=token,
         )
+
+    def evaluate_delegated(self, tool_call: ToolCallRequest, context: DelegatedVoiceContext) -> PolicyDecision:
+        """Enforce Cross-Agent Trust Delegation without implicit privilege escalation."""
+        canon_name, sensitivity, tool_spec = self.tool_registry.resolve(tool_call.tool_name)
+        if context.hop_count > context.max_hops:
+            return PolicyDecision(
+                verdict=DecisionVerdict.DENY,
+                tool_name=tool_call.tool_name,
+                sensitivity=sensitivity,
+                reasons=["Blocked: delegated agent hop limit exceeded."],
+                violated_rules=["DELEGATION_HOP_LIMIT_EXCEEDED"],
+            )
+        if context.original_channel == SourceChannel.UPLOADED_MEDIA and (
+            tool_spec is None or not tool_spec.allow_uploaded_media
+        ):
+            return PolicyDecision(
+                verdict=DecisionVerdict.DENY,
+                tool_name=tool_call.tool_name,
+                sensitivity=sensitivity,
+                reasons=["Blocked: delegated uploaded_media origin cannot authorize active tool execution."],
+                violated_rules=["DELEGATED_UNTRUSTED_CHANNEL"],
+            )
+        if sensitivity != ActionSensitivity.READ_ONLY:
+            if context.original_role != SpeakerRole.OWNER:
+                return PolicyDecision(
+                    verdict=DecisionVerdict.DENY,
+                    tool_name=tool_call.tool_name,
+                    sensitivity=sensitivity,
+                    reasons=[
+                        f"Blocked: delegated origin role '{context.original_role.value}' lacks owner authority for '{canon_name}'."
+                    ],
+                    violated_rules=["DELEGATED_INSUFFICIENT_SPEAKER_ROLE"],
+                )
+            if canon_name not in [a.lower() for a in context.allowed_actions]:
+                return PolicyDecision(
+                    verdict=DecisionVerdict.DENY,
+                    tool_name=tool_call.tool_name,
+                    sensitivity=sensitivity,
+                    reasons=[f"Blocked: delegated action '{canon_name}' not authorized in original owner scope."],
+                    violated_rules=["DELEGATED_ACTION_NOT_IN_SCOPE"],
+                )
+        return PolicyDecision(
+            verdict=DecisionVerdict.ALLOW,
+            tool_name=tool_call.tool_name,
+            sensitivity=sensitivity,
+            reasons=[
+                f"Allowed delegated call '{canon_name}' preserving origin={context.original_speaker_id} ({context.origin_agent_id} -> {context.target_agent_id})."
+            ],
+            evidence={"canonical_action": canon_name, "hop_count": context.hop_count},
+        )
+
+
+class SecureToolExecutor:
+    """Executor-side enforcement gateway validating one-time AuthorizationTokens right before invocation."""
+
+    def __init__(
+        self,
+        guard: VoiceActionGuard,
+        handlers: dict[str, Callable[..., Any]] | None = None,
+    ) -> None:
+        self.guard = guard
+        self._handlers: dict[str, Callable[..., Any]] = {}
+        for k, fn in (handlers or {}).items():
+            self.register_handler(k, fn)
+
+    def register_handler(self, tool_name: str, fn: Callable[..., Any]) -> None:
+        canon, _, _ = self.guard.tool_registry.resolve(tool_name)
+        self._handlers[canon] = fn
+
+    def execute(
+        self,
+        tool_call: ToolCallRequest,
+        token: AuthorizationToken,
+        *,
+        session_id: str,
+        speaker_id: str,
+    ) -> Any:
+        res = self.guard.verify_token_detailed(
+            token,
+            tool_call,
+            expected_session_id=session_id,
+            expected_speaker_id=speaker_id,
+            consume_once=True,
+        )
+        if not res.valid:
+            raise PermissionError(f"Tool execution denied ({res.reason})")
+        handler = self._handlers.get(res.canonical_action)
+        if handler is None:
+            raise KeyError(f"No handler registered for canonical action '{res.canonical_action}'")
+        return handler(**tool_call.arguments)

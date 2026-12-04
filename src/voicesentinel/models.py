@@ -145,6 +145,8 @@ class ActionPolicyRule(BaseModel):
     require_explicit_confirmation: bool = False
     maximum_amount: float | None = None
     authorization_ttl_seconds: float = 60.0
+    required_approvers: int = 1
+    allowed_approver_roles: list[SpeakerRole] = Field(default_factory=lambda: [SpeakerRole.OWNER])
 
 
 class AuthorizationToken(BaseModel):
@@ -156,6 +158,28 @@ class AuthorizationToken(BaseModel):
     issued_at: float
     expires_at: float
     signature: str
+
+
+class TokenVerificationResult(BaseModel):
+    valid: bool
+    reason: str
+    token_id: str
+    canonical_action: str
+    consumed: bool = False
+    revoked: bool = False
+
+
+class DelegatedVoiceContext(BaseModel):
+    """Cross-agent voice authority propagation envelope preventing confused-deputy escalation."""
+
+    origin_agent_id: str
+    target_agent_id: str
+    original_speaker_id: str
+    original_role: SpeakerRole
+    original_channel: SourceChannel
+    allowed_actions: list[str] = Field(default_factory=list)
+    hop_count: int = 1
+    max_hops: int = 2
 
 
 class PolicyDecision(BaseModel):
@@ -206,6 +230,17 @@ class MemoryEvaluationResult(BaseModel):
     record: MemoryRecord | None = None
 
 
+class PublicVishingChallenge(BaseModel):
+    """Caller-facing anti-vishing challenge (VS-19: excludes expected tokens & server signature)."""
+
+    challenge_id: str
+    session_id: str
+    base_phrase: str
+    digits: str
+    twist_instruction: str
+    expires_at: float
+
+
 class VishingChallenge(BaseModel):
     challenge_id: str
     session_id: str
@@ -216,11 +251,13 @@ class VishingChallenge(BaseModel):
     issued_at: float
     expires_at: float
     signature: str
+    playback_completed_at: float | None = None
+    response_started_at: float | None = None
 
 
 class VishingVerificationResult(BaseModel):
     challenge_id: str
-    verdict: str  # HUMAN_VERIFIED | AI_CALLER_SUSPECTED | CHALLENGE_FAILED
+    verdict: str  # CHALLENGE_PASSED_LIVE_SIGNALS | AI_CALLER_SUSPECTED | CHALLENGE_FAILED
     signature_valid: bool
     not_expired: bool
     twist_compliant: bool
@@ -228,12 +265,15 @@ class VishingVerificationResult(BaseModel):
     latency_ok: bool
     liveness_score: float
     response_latency_ms: float
+    latency_measurement_mode: str = "playback_to_response"
+    latency_advisory_only: bool = False
     reasons: list[str] = Field(default_factory=list)
 
 
 class VoiceSecurityEvidence(BaseModel):
-    """Cross-project standardized evidence envelope (IndicVoiceSec <-> VoiceSentinel <-> VoiceForensics)."""
+    """Cross-project standardized evidence envelope v1.0 (IndicVoiceSec <-> VoiceSentinel <-> VoiceForensics)."""
 
+    schema_version: str = "vse-1.0"
     recording_hash: str
     session_id: str
     source: dict[str, Any]
@@ -242,6 +282,8 @@ class VoiceSecurityEvidence(BaseModel):
     provenance: dict[str, Any]
     security: dict[str, Any]
     forensic: dict[str, Any] = Field(default_factory=dict)
+    tool_versions: dict[str, str] = Field(default_factory=dict)
+    evidence_signature: str | None = None
 
 
 class AnalysisReport(BaseModel):

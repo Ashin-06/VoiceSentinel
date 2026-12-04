@@ -213,6 +213,7 @@ class VoiceSentinelPipeline:
 
         rec_hash = hashlib.sha256(audio.astype(np.float32, copy=False).tobytes()).hexdigest()
         evidence = VoiceSecurityEvidence(
+            schema_version="vse-1.0",
             recording_hash=f"sha256:{rec_hash}",
             session_id=sid,
             source={"channel": source_channel.value, "sample_rate": sr, "duration_s": duration_s},
@@ -235,6 +236,7 @@ class VoiceSentinelPipeline:
                 ],
                 "memory_quarantined": sum(1 for m in memory_events if m.quarantined),
             },
+            tool_versions={"voicesentinel": "3.0.0", "asr": self.asr.name},
         )
 
         return AnalysisReport(
