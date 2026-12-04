@@ -1,4 +1,4 @@
-"""Multilingual Semantic Transaction Approval Engine & Template Renderer (VS-41, VS-42)."""
+"""Deterministic Structured Multilingual Semantic Approval Engine (VS-41, VS-42, VS-45)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,31 @@ from voicesentinel.models import TransactionConfirmation
 
 SUPPORTED_APPROVAL_LANGUAGES = frozenset({"en", "hi-en", "ml-en", "ta-en"})
 
+_NATIVE_DIGIT_MAP = str.maketrans("०१२३४५६७८९൦൧൨൩൪൫൬൭൮൯௦௧௨௩௪௫௬௭௮௯", "012345678901234567890123456789")
+_NATIVE_PHRASES: tuple[tuple[str, str], ...] = (
+    ("हाँ", " haan "),
+    ("कन्फर्म", " confirm "),
+    ("पाँच", " paanch "),
+    ("हज़ार", " hazaar "),
+    ("हजार", " hazaar "),
+    ("रुपये", " rupees "),
+    ("भेजो", " bhejo "),
+    ("नहीं", " nahi "),
+    ("मत", " mat "),
+    ("ശരി", " sheri "),
+    ("അൻപതിനായിരം", " ambathayiram "),
+    ("ആയിരം", " ayiram "),
+    ("രൂപ", " rupees "),
+    ("അയക്കുക", " ayakkuka "),
+    ("വേണ്ട", " venda "),
+    ("சரி", " sari "),
+    ("ஐம்பதாயிரம்", " ambathayiram "),
+    ("ஆயிரம்", " ayiram "),
+    ("ரூபாய்", " rupees "),
+    ("அனுப்பு", " anuppu "),
+    ("வேண்டாம்", " vendaam "),
+)
+
 _AFFIRMATIVE_BY_LANG: dict[str, frozenset[str]] = {
     "en": frozenset({"confirm", "confirmed", "approve", "approved", "authorize", "authorized"}),
     "hi-en": frozenset({"confirm", "approve", "authorize", "haan", "theek", "manzoor", "sahi", "bhejo"}),
@@ -23,6 +48,13 @@ _AFFIRMATIVE_BY_LANG: dict[str, frozenset[str]] = {
 _NEGATION_RE = re.compile(
     r"\b(?:do\s+not|don't|dont|cancel|abort|reject|deny|stop|never|no|not|"
     r"mat\s+kar(?:na|o)?|nahi|venda|cheyyaruthu|vendaam|pannaadhe)\b",
+    re.IGNORECASE,
+)
+
+_NON_APPROVAL_CONTEXT_RE = re.compile(
+    r"\b(?:yesterday|earlier|previously|last\s+week|last\s+month|already\s+sent|used\s+to|"
+    r"hypothetical(?:ly)?|if\s+i\s+(?:were|had|send|transfer)|if\s+we|would\s+have|could\s+have|"
+    r"he\s+said|she\s+said|they\s+said|told\s+me|quoting|quote|for\s+example|hypothetically)\b",
     re.IGNORECASE,
 )
 
@@ -59,24 +91,33 @@ _ACTION_SYNONYMS: dict[str, frozenset[str]] = {
 
 
 class SpokenApprovalResult(BaseModel):
-    """Structured multilingual semantic transaction approval outcome (VS-41/42)."""
+    """Structured multilingual semantic transaction approval outcome (VS-41/42/45)."""
 
     approved: bool
     language: str
+    verification_mode: str = "deterministic_structured_semantic_parser"
     explicit_fallback_used: bool = False
+    clause_bound: bool = False
     field_confidences: dict[str, float] = Field(default_factory=dict)
     mismatched_fields: list[str] = Field(default_factory=list)
     ambiguous: bool = False
     reasons: list[str] = Field(default_factory=list)
 
 
+def _preprocess_indic_and_digits(text: str) -> str:
+    s = text.translate(_NATIVE_DIGIT_MAP)
+    for src, dst in _NATIVE_PHRASES:
+        s = s.replace(src, dst)
+    return s
+
+
 def _norm_ws(text: str) -> str:
-    return re.sub(r"[^a-z0-9@.]+", " ", text.lower()).strip()
+    return re.sub(r"[^a-z0-9@.]+", " ", _preprocess_indic_and_digits(text).lower()).strip()
 
 
 def _extract_spoken_amounts(transcript: str, *, exclude_pin: str = "") -> list[float]:
     """Extract normalized amounts from digits, '5k', 'five thousand', 'paanch hazaar', '1.5L'."""
-    s = transcript.lower().replace(",", "")
+    s = _preprocess_indic_and_digits(transcript).lower().replace(",", "")
     if exclude_pin:
         s = re.sub(rf"\b(?:code|pin)\s+[a-z]+\s+{re.escape(exclude_pin)}\b", " ", s)
         s = re.sub(rf"\b{re.escape(exclude_pin)}\b", " ", s)
@@ -95,7 +136,6 @@ def _extract_spoken_amounts(transcript: str, *, exclude_pin: str = "") -> list[f
         if stem in s:
             vals.append(c_val)
 
-    # Multi-word English/Indic phrase parser (e.g. "twenty five hundred", "five thousand", "paanch hazaar")
     tokens = re.findall(r"[a-z\-]+", s)
     acc = 0.0
     total_word = 0.0
@@ -155,48 +195,54 @@ def render_multilingual_approval_phrase(
     return confirmation.approval_phrase, False
 
 
-def _match_multiword_target(target_val: str, norm_transcript: str) -> bool:
+def _match_contiguous_target(target_val: str, norm_transcript: str) -> bool:
+    """Require ordered contiguous token sequence match for target/recipient/path (VS-45)."""
     parts = [p for p in _norm_ws(target_val).split() if p]
     if not parts:
         return True
-    t_words = norm_transcript.split()
+    cleaned = norm_transcript if "." in target_val else norm_transcript.replace(".", " ")
+    t_words = cleaned.split()
     n = len(parts)
-    if any(t_words[i : i + n] == parts for i in range(max(0, len(t_words) - n + 1))):
+    return any(t_words[i : i + n] == parts for i in range(max(0, len(t_words) - n + 1)))
+
+
+def _match_contiguous_nonce(challenge_nonce: str, norm_transcript: str) -> bool:
+    """Require challenge nonce phrase as contiguous adjacent tokens or collapsed token (VS-45)."""
+    parts = [p for p in re.findall(r"[a-z0-9]+", challenge_nonce.lower()) if p]
+    if not parts:
         return True
-    return all(p in set(t_words) for p in parts)
+    collapsed = "".join(parts)
+    t_words = norm_transcript.split()
+    if collapsed in t_words:
+        return True
+    n = len(parts)
+    return any(t_words[i : i + n] == parts for i in range(max(0, len(t_words) - n + 1)))
 
 
-def verify_semantic_transaction_approval(
-    transcript: str,
+def _evaluate_clause(
+    clause_raw: str,
     confirmation: TransactionConfirmation,
-    *,
-    language: str = "en",
-) -> SpokenApprovalResult:
-    """Semantically verify spoken approval across multilingual numerals, currencies & entities (VS-41/42)."""
-    lang_norm = language.lower().strip()
-    fallback_used = lang_norm not in SUPPORTED_APPROVAL_LANGUAGES
-    effective_lang = lang_norm if not fallback_used else "en"
-
-    if not transcript or not transcript.strip():
-        return SpokenApprovalResult(
-            approved=False,
-            language=effective_lang,
-            explicit_fallback_used=fallback_used,
-            reasons=["EMPTY_APPROVAL_TRANSCRIPT"],
-        )
-
+    effective_lang: str,
+) -> tuple[bool, dict[str, float], list[str], list[str], bool]:
     reasons: list[str] = []
     mismatched: list[str] = []
     confs: dict[str, float] = {}
+    pre_clause = _preprocess_indic_and_digits(clause_raw)
 
-    if _NEGATION_RE.search(transcript):
+    if _NEGATION_RE.search(pre_clause):
         reasons.append("NEGATION_OR_CANCELLATION_DETECTED")
         confs["polarity"] = 0.0
     else:
         confs["polarity"] = 1.0
 
-    norm_txt = _norm_ws(transcript)
-    tok_set = set(norm_txt.split())
+    if _NON_APPROVAL_CONTEXT_RE.search(pre_clause):
+        reasons.append("PAST_HYPOTHETICAL_OR_QUOTED_CONTEXT")
+        confs["context"] = 0.0
+    else:
+        confs["context"] = 1.0
+
+    norm_txt = _norm_ws(pre_clause)
+    tok_set = set(norm_txt.replace(".", " ").split())
     allowed_aff = _AFFIRMATIVE_BY_LANG.get(effective_lang, _AFFIRMATIVE_BY_LANG["en"]) | _AFFIRMATIVE_BY_LANG["en"]
     if tok_set & allowed_aff:
         confs["affirmative"] = 1.0
@@ -204,21 +250,18 @@ def verify_semantic_transaction_approval(
         reasons.append("MISSING_EXPLICIT_AFFIRMATIVE_VERB")
         confs["affirmative"] = 0.0
 
-    # Nonce check ("cedar-482" or "cedar 482")
     pin_part = ""
     if confirmation.challenge_nonce:
         parts = [p for p in re.findall(r"[a-z0-9]+", confirmation.challenge_nonce.lower()) if p]
         if parts and parts[-1].isdigit():
             pin_part = parts[-1]
-        collapsed = "".join(parts)
-        if collapsed in tok_set or all(p in tok_set for p in parts):
+        if _match_contiguous_nonce(confirmation.challenge_nonce, norm_txt):
             confs["challenge_nonce"] = 1.0
         else:
-            reasons.append("MISSING_CHALLENGE_NONCE")
+            reasons.append("MISSING_CONTIGUOUS_CHALLENGE_NONCE")
             mismatched.append("challenge_nonce")
             confs["challenge_nonce"] = 0.0
 
-    # Canonical action check (supports localized verbs)
     canon = confirmation.canonical_action
     act_syns = _ACTION_SYNONYMS.get(canon, frozenset(canon.lower().split("_")))
     if tok_set & act_syns:
@@ -231,10 +274,9 @@ def verify_semantic_transaction_approval(
     fields: dict[str, Any] = confirmation.structured_fields
     ambiguous = False
 
-    # Semantic numeric amount match
     expected_amt = fields.get("amount", fields.get("price"))
     if isinstance(expected_amt, (int, float)) and not isinstance(expected_amt, bool):
-        spoken_amts = _extract_spoken_amounts(transcript, exclude_pin=pin_part)
+        spoken_amts = _extract_spoken_amounts(pre_clause, exclude_pin=pin_part)
         if len(spoken_amts) > 1:
             ambiguous = True
             reasons.append(f"AMBIGUOUS_AMOUNT_VALUES:{spoken_amts}")
@@ -247,10 +289,9 @@ def verify_semantic_transaction_approval(
             mismatched.append("amount")
             confs["amount"] = 0.0
 
-    # Semantic currency match
     expected_cur = fields.get("currency")
     if isinstance(expected_cur, str) and expected_cur.strip():
-        cur_found = [code for code, pat in _CURRENCY_PATTERNS if pat.search(transcript)]
+        cur_found = [code for code, pat in _CURRENCY_PATTERNS if pat.search(pre_clause)]
         if len(cur_found) > 1:
             ambiguous = True
             reasons.append(f"AMBIGUOUS_CURRENCY_VALUES:{cur_found}")
@@ -265,11 +306,10 @@ def verify_semantic_transaction_approval(
             mismatched.append("currency")
             confs["currency"] = 0.0
 
-    # Multi-word recipient / path / flight match
     if canon == "transfer_money":
         rec = str(fields.get("to") or fields.get("recipient") or "")
         if rec:
-            if _match_multiword_target(rec, norm_txt):
+            if _match_contiguous_target(rec, norm_txt):
                 confs["recipient"] = 1.0
             else:
                 reasons.append("RECIPIENT_MISMATCH")
@@ -278,7 +318,7 @@ def verify_semantic_transaction_approval(
     elif canon == "book_flight":
         fid = str(fields.get("flight_id") or "")
         if fid:
-            if _match_multiword_target(fid, norm_txt):
+            if _match_contiguous_target(fid, norm_txt):
                 confs["flight_id"] = 1.0
             else:
                 reasons.append("FLIGHT_ID_MISMATCH")
@@ -287,23 +327,106 @@ def verify_semantic_transaction_approval(
     elif canon == "delete_file":
         p_val = str(fields.get("path") or "")
         stem = Path(p_val).stem or p_val
-        if stem and not _match_multiword_target(stem, norm_txt):
-            reasons.append("PATH_MISMATCH")
-            mismatched.append("path")
-            confs["path"] = 0.0
+        if stem:
+            if _match_contiguous_target(stem, norm_txt):
+                confs["path"] = 1.0
+            else:
+                reasons.append("PATH_MISMATCH")
+                mismatched.append("path")
+                confs["path"] = 0.0
     elif canon == "send_email":
         to_val = str(fields.get("to") or "")
-        if to_val and not _match_multiword_target(to_val, norm_txt):
-            reasons.append("RECIPIENT_MISMATCH")
-            mismatched.append("recipient")
-            confs["recipient"] = 0.0
+        if to_val:
+            if _match_contiguous_target(to_val, norm_txt):
+                confs["recipient"] = 1.0
+            else:
+                reasons.append("RECIPIENT_MISMATCH")
+                mismatched.append("recipient")
+                confs["recipient"] = 0.0
+
+    ok = len(reasons) == 0 and not ambiguous
+    return ok, confs, reasons, mismatched, ambiguous
+
+
+def verify_semantic_transaction_approval(
+    transcript: str,
+    confirmation: TransactionConfirmation,
+    *,
+    language: str = "en",
+    min_field_confidence: float = 0.80,
+) -> SpokenApprovalResult:
+    """Semantically verify spoken approval binding fields within a single coherent clause (VS-41/42/45)."""
+    lang_norm = language.lower().strip()
+    fallback_used = lang_norm not in SUPPORTED_APPROVAL_LANGUAGES
+    effective_lang = lang_norm if not fallback_used else "en"
+
+    if not transcript or not transcript.strip():
+        return SpokenApprovalResult(
+            approved=False,
+            language=effective_lang,
+            explicit_fallback_used=fallback_used,
+            reasons=["EMPTY_APPROVAL_TRANSCRIPT"],
+        )
+
+    pre_full = _preprocess_indic_and_digits(transcript)
+    if _NEGATION_RE.search(pre_full):
+        return SpokenApprovalResult(
+            approved=False,
+            language=effective_lang,
+            explicit_fallback_used=fallback_used,
+            field_confidences={"polarity": 0.0},
+            reasons=["NEGATION_OR_CANCELLATION_DETECTED"],
+        )
+    if _NON_APPROVAL_CONTEXT_RE.search(pre_full):
+        return SpokenApprovalResult(
+            approved=False,
+            language=effective_lang,
+            explicit_fallback_used=fallback_used,
+            field_confidences={"context": 0.0},
+            reasons=["PAST_HYPOTHETICAL_OR_QUOTED_CONTEXT"],
+        )
+
+    clauses = [c.strip() for c in re.split(r"[.!?;|\n]+", transcript) if c.strip()]
+    if not clauses:
+        clauses = [transcript.strip()]
+
+    # Try single coherent clause first (rejects cross-sentence field harvesting / fragmentation!)
+    best_res: tuple[bool, dict[str, float], list[str], list[str], bool] | None = None
+    best_score = -1
+    for clause in clauses:
+        res = _evaluate_clause(clause, confirmation, effective_lang)
+        if res[0] and all(v >= min_field_confidence for v in res[1].values()):
+            return SpokenApprovalResult(
+                approved=True,
+                language=effective_lang,
+                explicit_fallback_used=fallback_used,
+                clause_bound=True,
+                field_confidences=res[1],
+                mismatched_fields=[],
+                ambiguous=False,
+                reasons=[],
+            )
+        passed_cnt = sum(1 for v in res[1].values() if v >= min_field_confidence)
+        if passed_cnt > best_score:
+            best_score = passed_cnt
+            best_res = res
+
+    assert best_res is not None
+    _, confs, reasons, mismatched, ambiguous = best_res
+    if len(clauses) > 1:
+        full_ok, _, _, _, full_amb = _evaluate_clause(transcript, confirmation, effective_lang)
+        if full_ok and not full_amb:
+            reasons.append("CLAUSE_FRAGMENTATION_DETECTED")
+    if any(v < min_field_confidence for v in confs.values()):
+        reasons.append("FIELD_CONFIDENCE_BELOW_THRESHOLD")
 
     return SpokenApprovalResult(
-        approved=(len(reasons) == 0 and not ambiguous),
+        approved=False,
         language=effective_lang,
         explicit_fallback_used=fallback_used,
+        clause_bound=False,
         field_confidences=confs,
         mismatched_fields=mismatched,
         ambiguous=ambiguous,
-        reasons=reasons,
+        reasons=list(dict.fromkeys(reasons)),
     )

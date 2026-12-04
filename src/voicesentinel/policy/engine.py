@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import re
@@ -815,25 +816,76 @@ class SecureToolExecutor:
             raise KeyError(f"No handler registered for canonical action '{res.canonical_action}'")
         return handler(**tool_call.arguments)
 
-    def execute_envelope(self, envelope: AuthorizedExecutionEnvelope) -> Any:
-        """Consume an immutable AuthorizedExecutionEnvelope, execute exact registered handler & log outcome (VS-43)."""
+    def execute_envelope(
+        self,
+        envelope: AuthorizedExecutionEnvelope,
+        *,
+        idempotency_key: str | None = None,
+    ) -> Any:
+        """Crash-safe envelope execution: persist EXECUTION_STARTED first, handle UNKNOWN without blind retries (VS-43/47)."""
         if not self.guard.verify_envelope(envelope):
             raise PermissionError("Invalid or tampered AuthorizedExecutionEnvelope signature.")
+
+        idem_key = idempotency_key or envelope.envelope_id
+        existing = self.guard.token_store.get_execution_outcome(envelope.envelope_id)
+        if existing is not None and existing["status"] in {"EXECUTION_STARTED", "EXECUTED", "OUTCOME_UNKNOWN"}:
+            raise PermissionError(f"Tool execution denied (IDEMPOTENCY_BLOCKED:{existing['status']})")
+
         req = ToolCallRequest(tool_name=envelope.canonical_action, arguments=dict(envelope.arguments))
-        out = self.execute(
-            req,
+        res = self.guard.verify_token_detailed(
             envelope.token,
-            session_id=envelope.session_id,
-            speaker_id=envelope.speaker_id,
+            req,
+            expected_session_id=envelope.session_id,
+            expected_speaker_id=envelope.speaker_id,
+            consume_once=True,
         )
-        out_sha = f"sha256:{hashlib.sha256(json.dumps(out, sort_keys=True, default=str).encode('utf-8')).hexdigest()}"
-        self.guard.token_store.record_execution_outcome(
+        if not res.valid:
+            raise PermissionError(f"Tool execution denied ({res.reason})")
+        handler = self._handlers.get(res.canonical_action)
+        if handler is None:
+            raise KeyError(f"No handler registered for canonical action '{res.canonical_action}'")
+
+        started_ok, start_rsn = self.guard.token_store.begin_execution(
             envelope_id=envelope.envelope_id,
+            idempotency_key=idem_key,
             token_id=envelope.token_id,
             confirmation_id=envelope.confirmation_id,
             canonical_action=envelope.canonical_action,
             arguments_hash=envelope.arguments_hash,
-            status="executed",
+        )
+        if not started_ok:
+            raise PermissionError(f"Tool execution denied ({start_rsn})")
+
+        call_kwargs = dict(envelope.arguments)
+        try:
+            if "idempotency_key" in inspect.signature(handler).parameters:
+                call_kwargs["idempotency_key"] = idem_key
+        except (TypeError, ValueError):
+            pass
+
+        try:
+            out = handler(**call_kwargs)
+        except (TimeoutError, ConnectionError, OSError) as exc:
+            self.guard.token_store.complete_execution(
+                envelope_id=envelope.envelope_id,
+                status="OUTCOME_UNKNOWN",
+                error_detail=f"Transient/crash uncertainty: {exc}",
+            )
+            raise
+        except Exception as exc:
+            self.guard.token_store.complete_execution(
+                envelope_id=envelope.envelope_id,
+                status="FAILED",
+                error_detail=str(exc),
+            )
+            raise
+
+        out_sha = f"sha256:{hashlib.sha256(json.dumps(out, sort_keys=True, default=str).encode('utf-8')).hexdigest()}"
+        ext_ref = str(out.get("external_ref")) if isinstance(out, dict) and out.get("external_ref") is not None else None
+        self.guard.token_store.complete_execution(
+            envelope_id=envelope.envelope_id,
+            status="EXECUTED",
             output_sha256=out_sha,
+            external_ref=ext_ref,
         )
         return out

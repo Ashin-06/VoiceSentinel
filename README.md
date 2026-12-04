@@ -1,20 +1,22 @@
-# VoiceSentinel (v5.3)
+# VoiceSentinel (v5.4)
 
 [![CI](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-**Hardened Voice-Agent Authorization Firewall: AES-256-GCM Encrypted Persistent `SpeakerRegistry`, Multilingual Semantic Approval (`en`/`hi-en`/`ml-en`/`ta-en`), Immutable `AuthorizedExecutionEnvelope`, Durable DuckDB `TokenLifecycleStore`, and `VoiceSentinelMiddleware.for_production()`.**
+**Hardened Voice-Agent Authorization Firewall: Immutable Historical Roles (`VS-44`), Clause-Bound Multilingual Semantic Verification (`VS-45`), Multi-Worker Resilient DuckDB Biometrics (`VS-46`), Crash-Safe Side-Effect Reconciliation (`VS-47`), Multi-Step Plan Firewall, and Policy Replay Engine.**
 
-> **Research Status Notice:** VoiceSentinel is an experimental research middleware and security architecture prototype — not a production-certified enterprise security appliance. Note: the PyPI name `voicesentinel` is occupied by an unrelated package; install from source or git. See [THREAT_MODEL.md](THREAT_MODEL.md) for STRIDE trust boundaries and residual risks.
+> **Research & Deployment Topology Notice:** VoiceSentinel is an experimental security middleware and research prototype. The embedded DuckDB stores support single-host multi-process workers via short-lived connections + retry backoff (`VS-46`); multi-host horizontal replicas should place PostgreSQL/Redis behind the same store interface. Note: the PyPI name `voicesentinel` is occupied by an unrelated package; install from source or git. See [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ---
 
-## v5.3 Production Hardening & Enforcement Upgrades
+## v5.4 Production Hardening & Enforcement Upgrades
 
-- **AES-256-GCM Persistent `SpeakerRegistry` (`VS-40`)**: `SpeakerRegistry(db_path=..., biometric_key=...)` encrypts voiceprint templates at rest with AES-256-GCM (`speaker_enrollments`), supports template versioning and explicit deletion (`delete_speaker`), and participates in `VoiceSentinelMiddleware.is_durable` (`for_production()`).
-- **Multilingual Semantic Transaction Approval (`VS-41`/`VS-42`)**: `verify_semantic_transaction_approval()` parses spoken word/Indic numerals (`five thousand`, `paanch hazaar`, `ambathayiram`), currencies, multi-word recipients (`"John Doe"`), negations, and ambiguity rather than naive substring matching, paired with `render_multilingual_approval_phrase()` (`en`, `hi-en`, `ml-en`, `ta-en`, explicit English fallback flag).
-- **Immutable `AuthorizedExecutionEnvelope` (`VS-43`)**: `approve_step_up_envelope()` + `execute_envelope()` seal approval, confirmation ID, single-use token, canonical action, and exact arguments into one HMAC-signed frozen envelope and persist execution outcomes in DuckDB `execution_outcomes`.
+- **Immutable Historical Speaker Roles & Signed Role Events (`VS-44`)**: `SpeakerRegistry.enroll()` never rewrites `role` on previous `speaker_enrollments` versions. Role changes record HMAC-signed `speaker_role_events` (`effective_from`, `effective_until`, `changed_by`, `authorized_by`) requiring non-empty `authorized_by` for `owner` promotions (`get_enrollment_history()`, `get_role_history()`).
+- **Hardened Multilingual Semantic Verification (`VS-45`)**: `verify_semantic_transaction_approval()` requires ordered contiguous recipient matching, contiguous challenge nonce phrase matching, single-clause binding (`CLAUSE_FRAGMENTATION_DETECTED`), native Devanagari/Malayalam/Tamil script & numeral normalization, past/hypothetical/quoted-context rejection, and fail-closed `min_field_confidence` thresholds.
+- **Multi-Worker Concurrency & Key Rotation (`VS-46`)**: Added jittered exponential backoff retry logic (`_run_with_retry`) across `SpeakerRegistry` & `TokenLifecycleStore` plus atomic `SpeakerRegistry.rotate_biometric_key(new_key)` and fail-closed `speaker_db_path`/`biometric_key` enforcement in `create_app(production_mode=True)`.
+- **Crash-Safe Envelope Execution & Reconciliation (`VS-47`)**: `execute_envelope()` persists `EXECUTION_STARTED` with unique `idempotency_key` BEFORE handler dispatch, transitions to `EXECUTED`, `FAILED`, or `OUTCOME_UNKNOWN` on network/crash timeouts without blind retry, and supports operator reconciliation (`reconcile_execution_outcome()`).
+- **Multi-Step Plan Firewall & Policy Replay (`plan_firewall.py`)**: `MultiStepPlanFirewall` blocks split-transfer structuring (`SPLIT_TRANSFER_STRUCTURING_DETECTED`), `read -> exfiltrate` chains, and >1 irreversible step per plan; `PolicyReplayEngine` diffs recorded tool calls under baseline vs. candidate rules cleanly without triggering side effects.
 - **Durable Confirmation & Fail-Closed Token Lifecycle (`VS-36`/`VS-37`)**: Pending confirmations persist in DuckDB `step_up_confirmations` with atomic transitions (`PENDING -> APPROVED -> TOKEN_ISSUED -> EXECUTED`, `EXPIRED`, `REVOKED`), linked directly to one-time token consumption. Unknown/unrecorded token IDs fail closed (`TOKEN_UNKNOWN_OR_UNRECORDED`), and unexpired tokens are never pruned.
 - **Durable Persistent `TokenLifecycleStore` (`VS-31`)**: Authorization-token issuance, one-time atomic consumption, and revocation are persisted in a thread-locked DuckDB `authorization_tokens` table so state survives restarts and spans workers safely.
 - **Trusted Media Playback & Response-Onset Attestation (`VS-32`/`VS-33`)**: `POST /api/vishing/playback-complete` and `POST /api/vishing/response-onset` require `"telephony_media"` gateway permission and bind timestamps to `media_stream_id`; missing onset timestamps fall back to explicitly flagged `latency_advisory_only=True` timing.

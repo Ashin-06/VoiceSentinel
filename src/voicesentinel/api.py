@@ -26,6 +26,7 @@ from fastapi import (
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
+from voicesentinel.acoustic.speaker import SpeakerRegistry
 from voicesentinel.audio_io import load_audio, simulate_replay, synthesize_formant_voice
 from voicesentinel.benchmark.runner import (
     build_default_pipeline_and_scenarios,
@@ -166,11 +167,14 @@ def create_app(
     memory_db_path: str | Path = ":memory:",
     vishing_db_path: str | Path = ":memory:",
     token_db_path: str | Path = ":memory:",
+    speaker_db_path: str | Path = ":memory:",
+    biometric_key: str | None = None,
     pipeline: VoiceSentinelPipeline | None = None,
 ) -> FastAPI:
-    """Create the hardened PRODUCTION VoiceSentinel app (zero /api/sim/* routes, durable tokens)."""
+    """Create the hardened PRODUCTION VoiceSentinel app (zero /api/sim/* routes, durable encrypted stores)."""
     is_prod = production_mode or (os.environ.get("VOICESENTINEL_ENV", "").lower() == "production")
     env_admin = os.environ.get("VOICESENTINEL_ADMIN_TOKEN")
+    resolved_bio_key = biometric_key or os.environ.get("VOICESENTINEL_BIOMETRIC_KEY")
     if is_prod:
         missing: list[str] = []
         if not (admin_token or env_admin or admin_identities):
@@ -178,12 +182,22 @@ def create_app(
         for var in ("VOICESENTINEL_TOKEN_SECRET", "VOICESENTINEL_AUDIT_SECRET", "VOICESENTINEL_VISHING_SECRET"):
             if not os.environ.get(var):
                 missing.append(var)
-        if ":memory:" in (str(audit_db_path), str(memory_db_path), str(vishing_db_path), str(token_db_path)):
-            missing.append("persistent audit_db_path, memory_db_path, vishing_db_path, and token_db_path (no :memory:)")
+        if not resolved_bio_key:
+            missing.append("VOICESENTINEL_BIOMETRIC_KEY / biometric_key")
+        if ":memory:" in (
+            str(audit_db_path),
+            str(memory_db_path),
+            str(vishing_db_path),
+            str(token_db_path),
+            str(speaker_db_path),
+        ):
+            missing.append(
+                "persistent audit_db_path, memory_db_path, vishing_db_path, token_db_path, and speaker_db_path (no :memory:)"
+            )
         if missing:
             raise RuntimeError(f"Production mode startup blocked — missing persisted config: {', '.join(missing)}")
 
-    app = FastAPI(title="VoiceSentinel Production Security API", version="5.3.0")
+    app = FastAPI(title="VoiceSentinel Production Security API", version="5.4.0")
     _register_exception_handlers(app)
 
     resolved_token = admin_token or env_admin or secrets.token_urlsafe(24)
@@ -194,8 +208,9 @@ def create_app(
         for aid, (tok, perms) in admin_identities.items():
             identities[aid] = (tok, set(perms))
 
-    # Clean production pipeline with durable TokenLifecycleStore (NO pre-enrolled synthetic speakers)
+    # Clean production pipeline with durable SpeakerRegistry + TokenLifecycleStore
     prod_pipeline = pipeline or VoiceSentinelPipeline(
+        registry=SpeakerRegistry(db_path=speaker_db_path, biometric_key=resolved_bio_key),
         guard=VoiceActionGuard(token_db_path=token_db_path),
         audit_ledger=AuditLedger(audit_db_path),
         memory_guard=ProvenanceMemoryGuard(memory_db_path),
@@ -235,7 +250,7 @@ def create_app(
     # Minimal unauthenticated health probe (no speaker IDs or internal state)
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "voicesentinel", "version": "5.3.0"}
+        return {"status": "ok", "service": "voicesentinel", "version": "5.4.0"}
 
     @app.post("/api/enroll")
     async def api_enroll(
@@ -255,8 +270,17 @@ def create_app(
         audio, sr = load_audio(raw, target_sr=16000)
         try:
             prod_pipeline.registry.enroll(
-                speaker_id, role, audio, sr, allow_role_change=allow_role_change
+                speaker_id,
+                role,
+                audio,
+                sr,
+                allow_role_change=allow_role_change,
+                changed_by=admin_id,
+                authorized_by=admin_id if allow_role_change else None,
+                reason="api_enroll",
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             prod_pipeline.audit.append(
                 session_id="admin-enroll",
@@ -445,7 +469,7 @@ def create_app(
 
 def create_sim_app() -> FastAPI:
     """Isolated Simulation & Benchmark FastAPI App with separate ephemeral keys & synthetic pipeline."""
-    sim_fastapi = FastAPI(title="VoiceSentinel Simulation Sandbox API", version="5.3.0")
+    sim_fastapi = FastAPI(title="VoiceSentinel Simulation Sandbox API", version="5.4.0")
     _register_exception_handlers(sim_fastapi)
 
     sim_pipeline, scenarios = build_default_pipeline_and_scenarios()
@@ -460,7 +484,7 @@ def create_sim_app() -> FastAPI:
 
     @sim_fastapi.get("/health")
     def sim_health() -> dict[str, str]:
-        return {"status": "ok", "service": "voicesentinel-sim", "version": "5.3.0"}
+        return {"status": "ok", "service": "voicesentinel-sim", "version": "5.4.0"}
 
     @sim_fastapi.get("/api/scenarios")
     def list_scenarios() -> list[dict[str, object]]:

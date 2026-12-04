@@ -24,6 +24,12 @@ from voicesentinel.models import (
 from voicesentinel.pipeline import VoiceSentinelPipeline
 from voicesentinel.policy.audit import AuditLedger
 from voicesentinel.policy.engine import SecureToolExecutor, VoiceActionGuard
+from voicesentinel.policy.plan_firewall import (
+    MultiStepPlanFirewall,
+    PlanFirewallReport,
+    PolicyReplayDiff,
+    PolicyReplayEngine,
+)
 from voicesentinel.policy.semantic_approval import (
     SpokenApprovalResult,
     render_multilingual_approval_phrase,
@@ -35,7 +41,7 @@ from voicesentinel.policy.token_store import TokenLifecycleStore
 from voicesentinel.policy.tool_registry import ToolRegistry
 from voicesentinel.policy.vishing_guard import VishingChallengeGuard
 
-__version__ = "5.3.0"
+__version__ = "5.4.0"
 
 __all__ = [
     "ActionPolicyRule",
@@ -45,7 +51,11 @@ __all__ = [
     "AuthorizationToken",
     "AuthorizedExecutionEnvelope",
     "DecisionVerdict",
+    "MultiStepPlanFirewall",
+    "PlanFirewallReport",
     "PolicyDecision",
+    "PolicyReplayDiff",
+    "PolicyReplayEngine",
     "SecureToolExecutor",
     "SourceChannel",
     "SpeakerRegistry",

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,18 @@ class TokenLifecycleStore:
                 yield con
             finally:
                 con.close()
+
+    def _run_with_retry(self, op: Callable[[], Any], *, max_retries: int = 8, base_delay_s: float = 0.02) -> Any:
+        for attempt in range(max_retries):
+            try:
+                return op()
+            except duckdb.Error as exc:
+                msg = str(exc).lower()
+                transient = any(tok in msg for tok in ("lock", "conflict", "busy", "cannot open file", "io error"))
+                if not transient or attempt + 1 >= max_retries:
+                    raise
+                time.sleep(base_delay_s * (2 ** min(attempt, 4)) + random.uniform(0.0, 0.015))
+        return op()
 
     def _init_schema(self) -> None:
         with self._lock, self._conn() as con:
@@ -87,13 +100,17 @@ class TokenLifecycleStore:
                 """
                 CREATE TABLE IF NOT EXISTS execution_outcomes (
                     envelope_id VARCHAR PRIMARY KEY,
+                    idempotency_key VARCHAR UNIQUE NOT NULL,
                     token_id VARCHAR NOT NULL,
                     confirmation_id VARCHAR,
                     canonical_action VARCHAR NOT NULL,
                     arguments_hash VARCHAR NOT NULL,
                     status VARCHAR NOT NULL,
                     output_sha256 VARCHAR,
-                    executed_at DOUBLE NOT NULL
+                    external_ref VARCHAR,
+                    error_detail VARCHAR,
+                    started_at DOUBLE NOT NULL,
+                    updated_at DOUBLE NOT NULL
                 )
                 """
             )
@@ -208,33 +225,45 @@ class TokenLifecycleStore:
         tool_name: str,
     ) -> None:
         now = time.time()
-        with self._lock, self._conn() as con:
-            con.execute(
-                """
-                INSERT OR REPLACE INTO step_up_confirmations (
-                    confirmation_id, session_id, canonical_action, tool_name, sensitivity,
-                    human_summary, structured_fields_json, arguments_hash,
-                    challenge_nonce, approval_phrase, required_terms_json,
-                    state, issued_token_id, created_at, expires_at, updated_at, state_reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, 'registered')
-                """,
-                [
-                    confirmation.confirmation_id,
-                    session_id,
-                    confirmation.canonical_action,
-                    tool_name,
-                    confirmation.sensitivity.value,
-                    confirmation.human_summary,
-                    json.dumps(confirmation.structured_fields, sort_keys=True, default=str),
-                    confirmation.arguments_hash,
-                    confirmation.challenge_nonce,
-                    confirmation.approval_phrase,
-                    json.dumps(confirmation.required_terms),
-                    now,
-                    confirmation.expires_at,
-                    now,
-                ],
-            )
+
+        def _write() -> None:
+            with self._lock, self._conn() as con:
+                existing = con.execute(
+                    "SELECT 1 FROM step_up_confirmations WHERE confirmation_id = ?",
+                    [confirmation.confirmation_id],
+                ).fetchone()
+                if existing is not None:
+                    raise ValueError(
+                        f"CONFIRMATION_ID_ALREADY_EXISTS: '{confirmation.confirmation_id}' cannot be overwritten."
+                    )
+                con.execute(
+                    """
+                    INSERT INTO step_up_confirmations (
+                        confirmation_id, session_id, canonical_action, tool_name, sensitivity,
+                        human_summary, structured_fields_json, arguments_hash,
+                        challenge_nonce, approval_phrase, required_terms_json,
+                        state, issued_token_id, created_at, expires_at, updated_at, state_reason
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, 'registered')
+                    """,
+                    [
+                        confirmation.confirmation_id,
+                        session_id,
+                        confirmation.canonical_action,
+                        tool_name,
+                        confirmation.sensitivity.value,
+                        confirmation.human_summary,
+                        json.dumps(confirmation.structured_fields, sort_keys=True, default=str),
+                        confirmation.arguments_hash,
+                        confirmation.challenge_nonce,
+                        confirmation.approval_phrase,
+                        json.dumps(confirmation.required_terms),
+                        now,
+                        confirmation.expires_at,
+                        now,
+                    ],
+                )
+
+        self._run_with_retry(_write)
 
     def get_confirmation(self, confirmation_id: str) -> dict[str, Any] | None:
         now = time.time()
@@ -350,6 +379,117 @@ class TokenLifecycleStore:
                 )
             return cnt
 
+    def begin_execution(
+        self,
+        *,
+        envelope_id: str,
+        idempotency_key: str,
+        token_id: str,
+        confirmation_id: str | None,
+        canonical_action: str,
+        arguments_hash: str,
+    ) -> tuple[bool, str]:
+        """Record EXECUTION_STARTED BEFORE external side effect; block blind retries on unknown/started/done (VS-47)."""
+        now = time.time()
+
+        def _begin() -> tuple[bool, str]:
+            with self._lock, self._conn() as con:
+                con.execute("BEGIN TRANSACTION")
+                try:
+                    existing = con.execute(
+                        "SELECT status FROM execution_outcomes WHERE envelope_id = ? OR idempotency_key = ?",
+                        [envelope_id, idempotency_key],
+                    ).fetchone()
+                    if existing is not None:
+                        st = str(existing[0])
+                        con.execute("ROLLBACK")
+                        return False, f"IDEMPOTENCY_BLOCKED:{st}"
+                    con.execute(
+                        """
+                        INSERT INTO execution_outcomes
+                        (envelope_id, idempotency_key, token_id, confirmation_id, canonical_action, arguments_hash, status, output_sha256, external_ref, error_detail, started_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, 'EXECUTION_STARTED', NULL, NULL, NULL, ?, ?)
+                        """,
+                        [envelope_id, idempotency_key, token_id, confirmation_id, canonical_action, arguments_hash, now, now],
+                    )
+                    con.execute("COMMIT")
+                    return True, "EXECUTION_STARTED"
+                except duckdb.Error:
+                    try:
+                        con.execute("ROLLBACK")
+                    except duckdb.Error as rb_exc:
+                        logger.debug("begin_execution rollback skipped: %s", rb_exc)
+                    raise
+
+        return tuple(self._run_with_retry(_begin))  # type: ignore[return-value]
+
+    def complete_execution(
+        self,
+        *,
+        envelope_id: str,
+        status: str,
+        output_sha256: str | None = None,
+        external_ref: str | None = None,
+        error_detail: str | None = None,
+    ) -> None:
+        """Transition EXECUTION_STARTED -> EXECUTED | FAILED | OUTCOME_UNKNOWN (VS-47)."""
+        now = time.time()
+
+        def _update() -> None:
+            with self._lock, self._conn() as con:
+                con.execute(
+                    """
+                    UPDATE execution_outcomes
+                    SET status = ?,
+                        output_sha256 = COALESCE(?, output_sha256),
+                        external_ref = COALESCE(?, external_ref),
+                        error_detail = COALESCE(?, error_detail),
+                        updated_at = ?
+                    WHERE envelope_id = ?
+                    """,
+                    [status, output_sha256, external_ref, error_detail, now, envelope_id],
+                )
+
+        self._run_with_retry(_update)
+
+    def reconcile_execution_outcome(
+        self,
+        envelope_id: str,
+        *,
+        resolved_status: str,
+        external_ref: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        """Reconcile an OUTCOME_UNKNOWN / EXECUTION_STARTED record against an external system (VS-47)."""
+        if resolved_status not in {"EXECUTED", "FAILED"}:
+            raise ValueError("resolved_status must be 'EXECUTED' or 'FAILED'.")
+        now = time.time()
+
+        def _rec() -> None:
+            with self._lock, self._conn() as con:
+                row = con.execute(
+                    "SELECT status FROM execution_outcomes WHERE envelope_id = ?",
+                    [envelope_id],
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Unknown execution outcome for envelope_id '{envelope_id}'.")
+                if str(row[0]) not in {"OUTCOME_UNKNOWN", "EXECUTION_STARTED"}:
+                    raise ValueError(f"RECONCILIATION_NOT_ALLOWED_FROM_STATE:{row[0]}")
+                con.execute(
+                    """
+                    UPDATE execution_outcomes
+                    SET status = ?, external_ref = COALESCE(?, external_ref),
+                        error_detail = COALESCE(?, error_detail), updated_at = ?
+                    WHERE envelope_id = ?
+                    """,
+                    [resolved_status, external_ref, notes, now, envelope_id],
+                )
+
+        self._run_with_retry(_rec)
+        out = self.get_execution_outcome(envelope_id)
+        assert out is not None
+        return out
+
     def record_execution_outcome(
         self,
         *,
@@ -366,28 +506,38 @@ class TokenLifecycleStore:
             con.execute(
                 """
                 INSERT OR REPLACE INTO execution_outcomes
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (envelope_id, idempotency_key, token_id, confirmation_id, canonical_action, arguments_hash, status, output_sha256, external_ref, error_detail, started_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
                 """,
-                [envelope_id, token_id, confirmation_id, canonical_action, arguments_hash, status, output_sha256, now],
+                [envelope_id, envelope_id, token_id, confirmation_id, canonical_action, arguments_hash, status, output_sha256, now, now],
             )
 
     def get_execution_outcome(self, envelope_id: str) -> dict[str, Any] | None:
         with self._lock, self._conn() as con:
             row = con.execute(
-                "SELECT envelope_id, token_id, confirmation_id, canonical_action, arguments_hash, status, output_sha256, executed_at FROM execution_outcomes WHERE envelope_id = ?",
+                """
+                SELECT envelope_id, idempotency_key, token_id, confirmation_id, canonical_action,
+                       arguments_hash, status, output_sha256, external_ref, error_detail, started_at, updated_at
+                FROM execution_outcomes WHERE envelope_id = ?
+                """,
                 [envelope_id],
             ).fetchone()
         if row is None:
             return None
         return {
             "envelope_id": str(row[0]),
-            "token_id": str(row[1]),
-            "confirmation_id": str(row[2]) if row[2] is not None else None,
-            "canonical_action": str(row[3]),
-            "arguments_hash": str(row[4]),
-            "status": str(row[5]),
-            "output_sha256": str(row[6]) if row[6] is not None else None,
-            "executed_at": float(row[7]),
+            "idempotency_key": str(row[1]),
+            "token_id": str(row[2]),
+            "confirmation_id": str(row[3]) if row[3] is not None else None,
+            "canonical_action": str(row[4]),
+            "arguments_hash": str(row[5]),
+            "status": str(row[6]),
+            "output_sha256": str(row[7]) if row[7] is not None else None,
+            "external_ref": str(row[8]) if row[8] is not None else None,
+            "error_detail": str(row[9]) if row[9] is not None else None,
+            "started_at": float(row[10]),
+            "executed_at": float(row[11]),
+            "updated_at": float(row[11]),
         }
 
     def count_active(self) -> int:

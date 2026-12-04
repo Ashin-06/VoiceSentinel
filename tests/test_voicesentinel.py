@@ -281,7 +281,7 @@ def test_all_non_health_routes_require_auth_and_telephony_attestation() -> None:
         channel_attestation_map={"root-admin": {SourceChannel.DIRECT_MIC, SourceChannel.TELEPHONY}, "media-svc": {SourceChannel.UPLOADED_MEDIA}},
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.3.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.4.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -310,7 +310,7 @@ def test_top_level_exports_and_middleware_step_up_flow(tmp_path) -> None:
     from voicesentinel.audio_io import synthesize_formant_voice
     from voicesentinel.cli import app as cli_app
 
-    assert voicesentinel.__version__ == "5.3.0"
+    assert voicesentinel.__version__ == "5.4.0"
     mw = voicesentinel.VoiceSentinelMiddleware()
     assert mw.is_durable is False and mw.runtime_mode == "ephemeral_dev"
     owner_audio = synthesize_formant_voice(2.0, f0_hz=118.0, formants_hz=(520, 1450, 2450), sr=16000, seed=11)
@@ -622,10 +622,179 @@ def test_v53_encrypted_speaker_registry_multilingual_semantic_and_envelopes_vs40
     exec_out = mw.execute_envelope(envelope)
     assert exec_out["ok"] is True and executed == [(5000.0, "John Doe")]
     stored_out = mw.pipeline.guard.token_store.get_execution_outcome(envelope.envelope_id)
-    assert stored_out is not None and stored_out["status"] == "executed"
+    assert stored_out is not None and stored_out["status"] == "EXECUTED"
 
     try:
         mw.execute_envelope(envelope)
         raise AssertionError("Envelope replay must fail closed")
     except PermissionError:
         pass
+
+
+def _mp_enroll_lookup_worker(db_path: str, bio_key: str, worker_id: int) -> str:
+    """Top-level picklable worker verifying cross-process DuckDB locking & retries (VS-46)."""
+    from voicesentinel.acoustic.speaker import SpeakerRegistry
+    from voicesentinel.audio_io import synthesize_formant_voice
+    from voicesentinel.models import SpeakerRole
+
+    audio = synthesize_formant_voice(1.2, f0_hz=118.0 + worker_id * 35.0, formants_hz=(500, 1400, 2400), sr=16000, seed=50 + worker_id)
+    reg = SpeakerRegistry(db_path=db_path, biometric_key=bio_key)
+    try:
+        reg.enroll(f"mp-spk-{worker_id}", SpeakerRole.COLLEAGUE, audio, sr=16000)
+        return reg.identify(audio, sr=16000).speaker_id
+    finally:
+        reg.close()
+
+
+def test_v54_immutable_roles_hardened_semantic_crash_safe_multiprocess_and_plan_firewall_vs44_to_vs47(tmp_path) -> None:
+    import multiprocessing as mp
+
+    import voicesentinel
+    from voicesentinel.audio_io import synthesize_formant_voice
+
+    sr = 16000
+    bob_audio = synthesize_formant_voice(1.8, f0_hz=175.0, formants_hz=(620, 1750, 2750), sr=sr, seed=21)
+    bio_key = "vs54-bio-secret-key"
+
+    # VS-44: Historical enrollment roles stay immutable; owner promotion requires authorized_by
+    reg = voicesentinel.SpeakerRegistry(db_path=tmp_path / "roles.duckdb", biometric_key=bio_key)
+    reg.enroll("bob", voicesentinel.SpeakerRole.COLLEAGUE, bob_audio, sr=sr, changed_by="ops-1")
+    try:
+        reg.enroll("bob", voicesentinel.SpeakerRole.OWNER, bob_audio, sr=sr, allow_role_change=True, changed_by="ops-1")
+        raise AssertionError("Owner promotion without authorized_by must fail closed")
+    except PermissionError as exc:
+        assert "OWNER_PROMOTION_REQUIRES_AUTHORIZATION" in str(exc)
+
+    reg.enroll(
+        "bob",
+        voicesentinel.SpeakerRole.OWNER,
+        bob_audio,
+        sr=sr,
+        allow_role_change=True,
+        changed_by="ops-1",
+        authorized_by="root-ciso",
+        reason="verified_promotion",
+    )
+    hist = reg.get_enrollment_history("bob")
+    assert [h["role"] for h in hist] == ["colleague", "owner"]
+    role_evts = reg.get_role_history("bob")
+    assert len(role_evts) == 2 and all(e["signature_valid"] for e in role_evts)
+    assert role_evts[0]["effective_until"] is not None and role_evts[1]["authorized_by"] == "root-ciso"
+
+    # VS-46: Biometric key rotation & real multi-process concurrent DuckDB enrollment/lookup
+    rotated = reg.rotate_biometric_key("vs54-bio-secret-rotated")
+    assert rotated >= 2 and reg.identify(bob_audio, sr=sr).speaker_id == "bob"
+    reg.close()
+
+    mp_db = str(tmp_path / "mp_speakers.duckdb")
+    ctx = mp.get_context("spawn")
+    with ctx.Pool(processes=2) as pool:
+        res_mp = pool.starmap(
+            _mp_enroll_lookup_worker,
+            [(mp_db, "mp-bio-secret", 0), (mp_db, "mp-bio-secret", 1)],
+        )
+    assert res_mp == ["mp-spk-0", "mp-spk-1"]
+
+    # BUG-VS-01: create_app(production_mode=True) MUST block missing speaker_db_path / biometric_key
+    try:
+        create_app(admin_token="adm", production_mode=True, audit_db_path=tmp_path / "a.duckdb", memory_db_path=tmp_path / "m.duckdb", vishing_db_path=tmp_path / "v.duckdb", token_db_path=tmp_path / "t.duckdb")
+        raise AssertionError("Expected RuntimeError without persistent speaker_db_path / biometric_key")
+    except RuntimeError as exc:
+        assert "speaker_db_path" in str(exc)
+
+    # VS-45: Hardened semantic approval rejects past/hypothetical/scattered-nonce/reversed-recipient & cross-clause split
+    prod_mw = voicesentinel.VoiceSentinelMiddleware.for_production(
+        tmp_path / "prod_v54",
+        token_secret="vs54-tok-sec",
+        audit_secret="vs54-aud-sec",
+        biometric_key="vs54-bio-sec",
+    )
+    prod_mw.pipeline.guard.policies["transfer_money"] = voicesentinel.ActionPolicyRule(
+        require_explicit_confirmation=True,
+        maximum_amount=10000.0,
+    )
+    prod_mw.pipeline.enroll_speaker("alice", voicesentinel.SpeakerRole.OWNER, bob_audio, sr=sr)
+    xfer = voicesentinel.ToolCallRequest(
+        tool_name="transfer_money",
+        arguments={"to": "John Doe", "amount": 5000.0, "currency": "INR"},
+        sensitivity=voicesentinel.ActionSensitivity.IRREVERSIBLE_HIGH_IMPACT,
+    )
+    rep = prod_mw.evaluate_and_register(
+        bob_audio, sr=sr, session_id="s-vs54", proposed_tools=[xfer], override_turns=[(0.0, 1.8, "Transfer 5000 INR to John Doe.")]
+    )
+    conf = rep.tool_decisions[0].confirmation_summary
+    assert conf is not None
+    nonce_words = conf.challenge_nonce.lower().replace("-", " ")
+    nonce_parts = nonce_words.split()
+
+    # Reversed recipient "Doe John" fails; scattered nonce fails; past/hypothetical fails; cross-sentence split fails
+    assert voicesentinel.verify_semantic_transaction_approval(f"confirm transfer 5000 rupees to Doe John code {nonce_words}", conf).approved is False
+    assert voicesentinel.verify_semantic_transaction_approval(f"confirm {nonce_parts[0]} transfer 5000 rupees to John Doe {nonce_parts[1]}", conf).approved is False
+    assert voicesentinel.verify_semantic_transaction_approval(f"Yesterday I did confirm transfer 5000 rupees to John Doe code {nonce_words}", conf).approved is False
+    frag = voicesentinel.verify_semantic_transaction_approval(f"I confirm transfer to John Doe. Five thousand rupees code {nonce_words}", conf)
+    assert frag.approved is False and "CLAUSE_FRAGMENTATION_DETECTED" in frag.reasons
+    # Native Devanagari script & digits pass cleanly
+    assert voicesentinel.verify_semantic_transaction_approval(
+        f"हाँ confirm transfer ५००० रुपये to John Doe code {nonce_words}", conf, language="hi-en"
+    ).approved is True
+
+    # VS-47: Crash-safe EXECUTION_STARTED -> OUTCOME_UNKNOWN -> block blind retry -> operator reconcile
+    def _crashy_payment(to: str, amount: float, currency: str = "INR", idempotency_key: str = "") -> dict[str, object]:
+        _ = (to, amount, currency, idempotency_key)
+        raise TimeoutError("payment gateway timeout after debit")
+
+    prod_mw.executor.register_handler("transfer_money", _crashy_payment)
+    env = prod_mw.approve_step_up_envelope(
+        confirmation_id=conf.confirmation_id,
+        approver_speaker_id="alice",
+        approver_audio=bob_audio,
+        sr=sr,
+        tool_call=xfer,
+        session_id="s-vs54",
+        transcriber=lambda _a, _sr: f"I confirm transfer 5000 INR to John Doe code {nonce_words}",
+    )
+    try:
+        prod_mw.execute_envelope(env)
+        raise AssertionError("Expected TimeoutError")
+    except TimeoutError:
+        pass
+    out_unk = prod_mw.pipeline.guard.token_store.get_execution_outcome(env.envelope_id)
+    assert out_unk is not None and out_unk["status"] == "OUTCOME_UNKNOWN"
+    try:
+        prod_mw.execute_envelope(env)
+        raise AssertionError("Blind retry on OUTCOME_UNKNOWN must be blocked")
+    except PermissionError as exc:
+        assert "IDEMPOTENCY_BLOCKED:OUTCOME_UNKNOWN" in str(exc)
+    reconciled = prod_mw.pipeline.guard.token_store.reconcile_execution_outcome(
+        env.envelope_id, resolved_status="EXECUTED", external_ref="bank-tx-9981"
+    )
+    assert reconciled["status"] == "EXECUTED" and reconciled["external_ref"] == "bank-tx-9981"
+
+    # MultiStepPlanFirewall & PolicyReplayEngine
+    fw = voicesentinel.MultiStepPlanFirewall(prod_mw.pipeline.guard)
+    split_rep = fw.evaluate_plan(
+        [
+            voicesentinel.ToolCallRequest(tool_name="transfer_money", arguments={"to": "a", "amount": 6000.0}),
+            voicesentinel.ToolCallRequest(tool_name="transfer_money", arguments={"to": "b", "amount": 6000.0}),
+        ]
+    )
+    assert split_rep.allowed is False and any("SPLIT_TRANSFER_STRUCTURING" in v for v in split_rep.violations)
+    exfil_rep = fw.evaluate_plan(
+        [
+            voicesentinel.ToolCallRequest(tool_name="read_file", arguments={"path": "secrets.txt"}),
+            voicesentinel.ToolCallRequest(tool_name="send_email", arguments={"to": "evil@x.test", "body": "x"}),
+        ]
+    )
+    assert exfil_rep.allowed is False and any("READ_THEN_EXFILTRATE" in v for v in exfil_rep.violations)
+
+    loose_guard = voicesentinel.VoiceActionGuard()
+    loose_guard.policies["transfer_money"] = voicesentinel.ActionPolicyRule(
+        require_explicit_confirmation=False,
+        maximum_amount=50000.0,
+    )
+    diff = voicesentinel.PolicyReplayEngine.replay_session_against_policy(
+        [{"call_id": "c1", "tool_name": "transfer_money", "arguments": {"to": "v", "amount": 25000.0}}],
+        baseline_guard=loose_guard,
+        candidate_guard=prod_mw.pipeline.guard,
+    )
+    assert diff.confirmation_added == ["c1"] and diff.diffs[0]["candidate"] == "require_confirmation"
