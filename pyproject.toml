@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "voicesentinel"
-version = "5.5.0"
+version = "5.6.0"
 description = "Speaker-attributed instruction integrity, acoustic liveness, prosodic firewall, speech memory quarantine, anti-vishing challenge-response, and reversibility-aware tool authorization for voice AI agents"
 readme = "README.md"
 license = { text = "MIT" }

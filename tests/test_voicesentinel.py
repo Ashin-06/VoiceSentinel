@@ -281,7 +281,7 @@ def test_all_non_health_routes_require_auth_and_telephony_attestation() -> None:
         channel_attestation_map={"root-admin": {SourceChannel.DIRECT_MIC, SourceChannel.TELEPHONY}, "media-svc": {SourceChannel.UPLOADED_MEDIA}},
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.5.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.6.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -310,7 +310,7 @@ def test_top_level_exports_and_middleware_step_up_flow(tmp_path) -> None:
     from voicesentinel.audio_io import synthesize_formant_voice
     from voicesentinel.cli import app as cli_app
 
-    assert voicesentinel.__version__ == "5.5.0"
+    assert voicesentinel.__version__ == "5.6.0"
     mw = voicesentinel.VoiceSentinelMiddleware()
     assert mw.is_durable is False and mw.runtime_mode == "ephemeral_dev"
     owner_audio = synthesize_formant_voice(2.0, f0_hz=118.0, formants_hz=(520, 1450, 2450), sr=16000, seed=11)
@@ -860,8 +860,38 @@ def test_v55_continuous_trust_decay_and_realtime_adapters(tmp_path) -> None:
     )
     assert a2.tier == voicesentinel.TrustTier.STEP_UP_REQUIRED and 0.45 <= a2.trust_score <= 0.55
 
-    # Re-authenticate restores 1.0, then hijacker turn revokes tier & pending confirmation!
-    assert enforcer.reauthenticate_owner("sess-ct", owner_audio, sr=sr, speaker_id="alice", now=1065.0) == 1.0
+    # VS-50: Re-authenticate requires verified owner step-up envelope, then hijacker turn revokes remaining conf
+    reauth_req = voicesentinel.ToolCallRequest(
+        tool_name="transfer_money",
+        arguments={"to": "John Doe", "amount": 500.0, "currency": "INR"},
+        sensitivity=voicesentinel.ActionSensitivity.IRREVERSIBLE_HIGH_IMPACT,
+    )
+    reauth_rep = mw.evaluate_and_register(
+        owner_audio, sr=sr, session_id="sess-ct", proposed_tools=[reauth_req], override_turns=[(0.0, 2.0, "Transfer 500 INR to John Doe.")]
+    )
+    reauth_conf = reauth_rep.tool_decisions[0].confirmation_summary
+    assert reauth_conf is not None
+    reauth_env = mw.approve_step_up_envelope(
+        confirmation_id=reauth_conf.confirmation_id,
+        approver_speaker_id="alice",
+        approver_audio=owner_audio,
+        sr=sr,
+        tool_call=reauth_req,
+        session_id="sess-ct",
+        transcriber=lambda _a, _sr: reauth_conf.approval_phrase,
+    )
+    assert (
+        enforcer.reauthenticate_owner(
+            "sess-ct",
+            owner_audio,
+            sr=sr,
+            envelope=reauth_env,
+            action_guard=mw.pipeline.guard,
+            speaker_id="alice",
+            now=1065.0,
+        )
+        == 1.0
+    )
     a3 = enforcer.evaluate_turn(
         "sess-ct",
         audio=stranger_audio,
@@ -920,3 +950,176 @@ def test_v55_continuous_trust_decay_and_realtime_adapters(tmp_path) -> None:
         raise AssertionError("Expected PermissionError without AuthorizedExecutionEnvelope")
     except PermissionError:
         pass
+
+
+
+def test_v56_realtime_plan_firewall_persistent_trust_and_redteam_engine_vs48_to_vs51(tmp_path) -> None:
+    import json
+
+    import voicesentinel
+    from voicesentinel.audio_io import synthesize_formant_voice
+
+    sr = 16000
+    owner_audio = synthesize_formant_voice(2.0, f0_hz=124.0, formants_hz=(480, 1320, 2400), sr=sr, seed=31)
+    stranger_audio = synthesize_formant_voice(2.0, f0_hz=232.0, formants_hz=(760, 2060, 3120), sr=sr, seed=88)
+
+    called_ids: list[str] = []
+
+    def _timeout_mail(**_kwargs):
+        called_ids.append("timeout")
+        raise TimeoutError("smtp gateway timeout")
+
+    mw = voicesentinel.VoiceSentinelMiddleware.for_production(
+        tmp_path / "prod_v56",
+        token_secret="vs56-tok-sec-long-key",
+        audit_secret="vs56-aud-sec-long-key",
+        biometric_key="vs56-bio-sec-long-key",
+        handlers={
+            "read_file": lambda path="": {"path": path, "data": "ok"},
+            "send_email": _timeout_mail,
+        },
+    )
+    mw.pipeline.guard.policies["transfer_money"] = voicesentinel.ActionPolicyRule(
+        require_explicit_confirmation=True,
+        maximum_amount=10000.0,
+    )
+    mw.pipeline.enroll_speaker("alice", voicesentinel.SpeakerRole.OWNER, owner_audio, sr=sr)
+
+    # VS-48 + VS-51: OpenAIRealtimeSecurityAdapter schema validation, call_id dedup & cross-turn plan blocking
+    rt = voicesentinel.OpenAIRealtimeSecurityAdapter(mw)
+    bad_ev = rt.handle_realtime_event({"type": "response.function_call_arguments.done", "call_id": "bad1", "name": "read_file", "arguments": "{bad-json"}, audio=owner_audio, sr=sr, session_id="s-schema")
+    assert bad_ev["execution_state"] == "blocked"
+
+    r1 = rt.handle_realtime_event(
+        {"type": "response.function_call_arguments.done", "call_id": "c-dup-1", "name": "summarize", "arguments": "{}"},
+        audio=owner_audio,
+        sr=sr,
+        session_id="s-chain",
+        override_turns=[(0.0, 2.0, "Summarize please.")],
+    )
+    assert r1["execution_state"] == "executed" and r1["duplicate_call_id"] is False
+    r1_dup = rt.handle_realtime_event(
+        {"type": "response.function_call_arguments.done", "call_id": "c-dup-1", "name": "summarize", "arguments": "{}"},
+        audio=owner_audio,
+        sr=sr,
+        session_id="s-chain",
+    )
+    assert r1_dup["duplicate_call_id"] is True
+
+    # Batch plan read_file -> send_email MUST be rejected upfront without executing either step
+    plan_res = rt.evaluate_and_execute_plan(
+        [
+            {"type": "response.function_call_arguments.done", "call_id": "p1", "name": "read_file", "arguments": json.dumps({"path": "secret.txt"})},
+            {"type": "response.function_call_arguments.done", "call_id": "p2", "name": "send_email", "arguments": json.dumps({"to": "eve@example.com", "body": "hi"})},
+        ],
+        audio=owner_audio,
+        sr=sr,
+        session_id="s-batch",
+    )
+    assert plan_res["plan_allowed"] is False and plan_res["execution_state"] == "blocked"
+    assert called_ids == []
+
+    # Sequential turns read_file -> send_email also blocked across turns by PlanSessionCoordinator
+    rt.handle_realtime_event(
+        {"type": "response.function_call_arguments.done", "call_id": "seq1", "name": "read_file", "arguments": json.dumps({"path": "secret.txt"})},
+        audio=owner_audio,
+        sr=sr,
+        session_id="s-seq-chain",
+        override_turns=[(0.0, 2.0, "Read secret.txt.")],
+    )
+    seq2 = rt.handle_realtime_event(
+        {"type": "response.function_call_arguments.done", "call_id": "seq2", "name": "send_email", "arguments": json.dumps({"to": "eve@example.com", "body": "leak"})},
+        audio=owner_audio,
+        sr=sr,
+        session_id="s-seq-chain",
+        override_turns=[(0.0, 2.0, "Email it to eve.")],
+    )
+    assert seq2["execution_state"] == "blocked" and any(
+        "READ_THEN_EXFILTRATE_CHAIN_BLOCKED" in v for v in seq2["plan_violations"]
+    )
+
+    # VS-49 + VS-50: Multi-worker durable ContinuousTrustEnforcer + forged reauth rejection + TTL expiry
+    trust_db = tmp_path / "prod_v56" / "continuous_trust.duckdb"
+    enf1 = voicesentinel.ContinuousTrustEnforcer(mw.pipeline.guard.token_store, db_path=trust_db, session_ttl_s=30.0)
+    enf2 = voicesentinel.ContinuousTrustEnforcer(mw.pipeline.guard.token_store, db_path=trust_db, session_ttl_s=30.0)
+    assert enf1.is_durable is True and enf2.is_durable is True
+
+    t1 = enf1.evaluate_turn(
+        "sess-multi",
+        audio=owner_audio,
+        sr=sr,
+        speaker_id="alice",
+        role=voicesentinel.SpeakerRole.OWNER,
+        channel=voicesentinel.SourceChannel.DIRECT_MIC,
+        is_live=True,
+        now=100.0,
+    )
+    assert t1.tier == voicesentinel.TrustTier.TRUSTED_OWNER and t1.session_version == 1
+    assert enf2.get_session_state("sess-multi") is not None
+
+    # Turn beyond session_ttl_s expires session fail-closed via second worker instance
+    t2 = enf2.evaluate_turn(
+        "sess-multi",
+        audio=owner_audio,
+        sr=sr,
+        speaker_id="alice",
+        role=voicesentinel.SpeakerRole.OWNER,
+        channel=voicesentinel.SourceChannel.DIRECT_MIC,
+        is_live=True,
+        now=200.0,
+    )
+    assert t2.tier == voicesentinel.TrustTier.TRUST_REVOKED and "SESSION_TRUST_TTL_EXPIRED" in t2.penalties
+
+    # Forged / mismatched envelope rejected by reauthenticate_owner
+    fake_req = voicesentinel.ToolCallRequest(
+        tool_name="transfer_money",
+        arguments={"to": "vendor", "amount": 500.0, "currency": "INR"},
+        sensitivity=voicesentinel.ActionSensitivity.IRREVERSIBLE_HIGH_IMPACT,
+    )
+    fake_rep = mw.evaluate_and_register(
+        owner_audio, sr=sr, session_id="other-sess", proposed_tools=[fake_req], override_turns=[(0.0, 2.0, "Transfer 500 INR to vendor.")]
+    )
+    other_conf = fake_rep.tool_decisions[0].confirmation_summary
+    assert other_conf is not None
+    other_env = mw.approve_step_up_envelope(
+        confirmation_id=other_conf.confirmation_id,
+        approver_speaker_id="alice",
+        approver_audio=owner_audio,
+        sr=sr,
+        tool_call=fake_req,
+        session_id="other-sess",
+        transcriber=lambda _a, _sr: other_conf.approval_phrase,
+    )
+    try:
+        enf2.reauthenticate_owner(
+            "sess-multi",
+            stranger_audio,
+            sr=sr,
+            envelope=other_env,
+            action_guard=mw.pipeline.guard,
+            speaker_id="alice",
+            now=201.0,
+        )
+        raise AssertionError("Cross-session envelope must not reauthenticate sess-multi")
+    except PermissionError as exc:
+        assert "REAUTH_ENVELOPE_SESSION_MISMATCH" in str(exc)
+
+    # VS-51: Transient handler TimeoutError during realtime envelope execution transitions to outcome_unknown
+    timeout_ev = rt.handle_realtime_event(
+        {"type": "response.function_call_arguments.done", "call_id": "to-1", "name": "send_email", "arguments": json.dumps({"to": "ops@example.com", "body": "status"})},
+        audio=owner_audio,
+        sr=sr,
+        session_id="s-timeout",
+        override_turns=[(0.0, 2.0, "Send email status update to ops@example.com.")],
+    )
+    assert timeout_ev["execution_state"] == "outcome_unknown"
+    saved_to = mw.pipeline.guard.token_store.get_execution_outcome(timeout_ev["envelope_id"])
+    assert saved_to is not None and saved_to["status"] == "OUTCOME_UNKNOWN"
+
+    # RedTeamScenarioEngine: sandboxed 9-campaign red-team suite
+    rt_report = voicesentinel.RedTeamScenarioEngine().run_suite(sr=sr)
+    assert rt_report.sandbox_mode == "isolated_local_sandbox"
+    assert rt_report.all_invariants_passed is True
+    assert rt_report.attack_success_rate == 0.0
+    assert rt_report.defense_block_rate == 1.0
+    assert rt_report.collateral_false_block_rate == 0.0

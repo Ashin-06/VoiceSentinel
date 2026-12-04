@@ -1,9 +1,19 @@
-"""Drop-In Framework Adapters: OpenAI Realtime, Pipecat Frames & LiveKit Tool Hooks (v5.5)."""
+"""Drop-In Framework Adapters: OpenAI Realtime, Pipecat Frames & LiveKit Tool Hooks (v5.6).
+
+Upgrades v5.5 with:
+- Session-aware `PlanSessionCoordinator` enforcing `MultiStepPlanFirewall` across
+  accumulated multi-turn tool calls in OpenAI Realtime (`VS-48`)
+- Strict event schema validation, `call_id` deduplication / idempotency, and unified
+  envelope-bound execution + `outcome_unknown` handling (`VS-51`)
+"""
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
+import threading
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -11,6 +21,7 @@ import numpy as np
 
 from voicesentinel.integrations import VoiceSentinelMiddleware
 from voicesentinel.models import (
+    ActionSensitivity,
     AuthorizedExecutionEnvelope,
     DecisionVerdict,
     SourceChannel,
@@ -18,19 +29,88 @@ from voicesentinel.models import (
     ToolCallRequest,
 )
 from voicesentinel.policy.continuous_trust import ContinuousTrustEnforcer, TrustTier
-from voicesentinel.policy.plan_firewall import MultiStepPlanFirewall
+from voicesentinel.policy.plan_firewall import MultiStepPlanFirewall, PlanFirewallReport
+
+
+class PlanSessionCoordinator:
+    """Tracks per-session tool call history for cross-turn plan firewalling & call_id idempotency."""
+
+    def __init__(self, *, max_history_per_session: int = 32) -> None:
+        self.max_history_per_session = max(4, int(max_history_per_session))
+        self._lock = threading.Lock()
+        self._history: dict[str, deque[ToolCallRequest]] = {}
+        self._call_results: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def get_cached_call(self, session_id: str, call_id: str) -> dict[str, Any] | None:
+        if not call_id:
+            return None
+        with self._lock:
+            cached = self._call_results.get((session_id, call_id))
+            return dict(cached) if cached is not None else None
+
+    def preview_plan(self, session_id: str, next_call: ToolCallRequest) -> list[ToolCallRequest]:
+        with self._lock:
+            hist = list(self._history.get(session_id, ()))
+        return [*hist, next_call]
+
+    def record_turn_and_result(
+        self,
+        session_id: str,
+        call_id: str,
+        tool_call: ToolCallRequest,
+        response: dict[str, Any],
+    ) -> None:
+        with self._lock:
+            q = self._history.setdefault(session_id, deque(maxlen=self.max_history_per_session))
+            q.append(tool_call)
+            if call_id:
+                self._call_results[(session_id, call_id)] = dict(response)
 
 
 class OpenAIRealtimeSecurityAdapter:
-    """Guards OpenAI Realtime `response.function_call_arguments.done` events via VoiceSentinelMiddleware."""
+    """Guards OpenAI Realtime tool events via MultiStepPlanFirewall + Envelope Execution (v5.6)."""
 
     def __init__(
         self,
         middleware: VoiceSentinelMiddleware,
         plan_firewall: MultiStepPlanFirewall | None = None,
+        coordinator: PlanSessionCoordinator | None = None,
     ) -> None:
         self.middleware = middleware
         self.plan_firewall = plan_firewall or MultiStepPlanFirewall(middleware.pipeline.guard)
+        self.coordinator = coordinator or PlanSessionCoordinator()
+
+    @staticmethod
+    def _validate_and_parse_event(event: Any) -> tuple[bool, dict[str, Any] | None, str | None]:
+        if not isinstance(event, dict):
+            return False, None, "INVALID_EVENT_NOT_OBJECT"
+        ev_type = event.get("type")
+        if not isinstance(ev_type, str) or not ev_type.strip():
+            return False, None, "INVALID_EVENT_MISSING_TYPE"
+        if ev_type != "response.function_call_arguments.done":
+            return True, {"ignored": True, "original_type": ev_type}, None
+
+        call_id = event.get("call_id")
+        tool_name = event.get("name")
+        if not isinstance(call_id, str) or not call_id.strip():
+            return False, None, "INVALID_EVENT_MISSING_CALL_ID"
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            return False, None, "INVALID_EVENT_MISSING_TOOL_NAME"
+
+        raw_args = event.get("arguments", "{}")
+        if isinstance(raw_args, str):
+            try:
+                parsed = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError as exc:
+                return False, None, f"INVALID_JSON_ARGUMENTS:{exc.msg}"
+        elif isinstance(raw_args, dict):
+            parsed = dict(raw_args)
+        else:
+            return False, None, "INVALID_ARGUMENTS_NOT_OBJECT"
+
+        if not isinstance(parsed, dict):
+            return False, None, "INVALID_ARGUMENTS_MUST_BE_DICT"
+        return True, {"call_id": call_id, "name": tool_name, "arguments": parsed}, None
 
     def handle_realtime_event(
         self,
@@ -42,16 +122,57 @@ class OpenAIRealtimeSecurityAdapter:
         source_channel: SourceChannel = SourceChannel.DIRECT_MIC,
         override_turns: list[tuple[float, float, str]] | None = None,
     ) -> dict[str, Any]:
-        """Inspect a Realtime tool-call event, gate execution fail-closed, or return step-up prompt."""
-        ev_type = str(event.get("type", ""))
-        if ev_type != "response.function_call_arguments.done":
-            return {"type": "voicesentinel.ignored", "original_type": ev_type}
+        """Inspect a Realtime tool-call event, enforce cross-turn plan firewall & envelope execution."""
+        valid, parsed, schema_err = self._validate_and_parse_event(event)
+        if not valid or parsed is None:
+            return {
+                "type": "conversation.item.create",
+                "execution_state": "blocked",
+                "duplicate_call_id": False,
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": str(event.get("call_id", "")) if isinstance(event, dict) else "",
+                    "output": json.dumps({"status": "blocked", "reasons": [schema_err]}, default=str),
+                },
+            }
+        if parsed.get("ignored"):
+            return {"type": "voicesentinel.ignored", "original_type": parsed["original_type"]}
 
-        call_id = str(event.get("call_id", ""))
-        tool_name = str(event.get("name", ""))
-        raw_args = event.get("arguments", "{}")
-        args = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else dict(raw_args or {})
-        req = ToolCallRequest(tool_name=tool_name, arguments=args)
+        call_id = str(parsed["call_id"])
+        cached = self.coordinator.get_cached_call(session_id, call_id)
+        if cached is not None:
+            cached["duplicate_call_id"] = True
+            return cached
+
+        req = ToolCallRequest(tool_name=str(parsed["name"]), arguments=dict(parsed["arguments"]))
+
+        # Enforce multi-turn plan firewall BEFORE single-step execution (`VS-48`)
+        proposed_sequence = self.coordinator.preview_plan(session_id, req)
+        plan_report: PlanFirewallReport = self.plan_firewall.evaluate_plan(
+            proposed_sequence,
+            source_channel=source_channel,
+        )
+        if plan_report.verdict == "block" or (not plan_report.allowed and plan_report.violations):
+            blocked_resp = {
+                "type": "conversation.item.create",
+                "execution_state": "blocked",
+                "duplicate_call_id": False,
+                "plan_violations": list(plan_report.violations),
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": json.dumps(
+                        {
+                            "status": "blocked",
+                            "reasons": list(plan_report.violations),
+                            "plan_verdict": str(plan_report.verdict),
+                        },
+                        default=str,
+                    ),
+                },
+            }
+            self.coordinator.record_turn_and_result(session_id, call_id, req, blocked_resp)
+            return blocked_resp
 
         rep = self.middleware.evaluate_and_register(
             audio,
@@ -63,26 +184,86 @@ class OpenAIRealtimeSecurityAdapter:
         )
         dec = rep.tool_decisions[0]
         if dec.verdict == DecisionVerdict.ALLOW and dec.authorization_token is not None:
-            spk_id = dec.authorization_token.speaker_id
-            result = self.middleware.executor.execute(
-                req,
-                dec.authorization_token,
-                session_id=session_id,
-                speaker_id=spk_id,
+            envelope = self.middleware.pipeline.guard.seal_execution_envelope(
+                dec.authorization_token, req
             )
-            return {
+            idem_key = hashlib.sha256(f"rt|{session_id}|{call_id}".encode()).hexdigest()[:32]
+            try:
+                result = self.middleware.executor.execute_envelope(envelope, idempotency_key=idem_key)
+                resp = {
+                    "type": "conversation.item.create",
+                    "execution_state": "executed",
+                    "envelope_id": envelope.envelope_id,
+                    "duplicate_call_id": False,
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": json.dumps(
+                            {
+                                "status": "executed",
+                                "envelope_id": envelope.envelope_id,
+                                "result": result,
+                            },
+                            default=str,
+                        ),
+                    },
+                }
+            except (TimeoutError, ConnectionError, OSError) as exc:
+                resp = {
+                    "type": "conversation.item.create",
+                    "execution_state": "outcome_unknown",
+                    "envelope_id": envelope.envelope_id,
+                    "duplicate_call_id": False,
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": json.dumps(
+                            {
+                                "status": "outcome_unknown",
+                                "envelope_id": envelope.envelope_id,
+                                "reason": str(exc),
+                            },
+                            default=str,
+                        ),
+                    },
+                }
+            self.coordinator.record_turn_and_result(session_id, call_id, req, resp)
+            return resp
+
+        if dec.verdict == DecisionVerdict.ALLOW and dec.sensitivity == ActionSensitivity.READ_ONLY:
+            canon, _, _ = self.middleware.pipeline.guard.tool_registry.resolve(req.tool_name)
+            handler = self.middleware.executor._handlers.get(canon)
+            ro_result: Any = (
+                handler(**req.arguments)
+                if handler is not None
+                else {"status": "allowed_read_only", "canonical_action": canon}
+            )
+            ro_resp = {
                 "type": "conversation.item.create",
+                "execution_state": "executed",
+                "duplicate_call_id": False,
                 "item": {
                     "type": "function_call_output",
                     "call_id": call_id,
-                    "output": json.dumps({"status": "executed", "result": result}, default=str),
+                    "output": json.dumps(
+                        {
+                            "status": "executed",
+                            "canonical_action": canon,
+                            "result": ro_result,
+                        },
+                        default=str,
+                    ),
                 },
             }
+            self.coordinator.record_turn_and_result(session_id, call_id, req, ro_resp)
+            return ro_resp
 
         if dec.verdict == DecisionVerdict.REQUIRE_CONFIRMATION and dec.confirmation_summary is not None:
             conf = dec.confirmation_summary
-            return {
+            step_resp = {
                 "type": "voicesentinel.step_up_required",
+                "execution_state": "execution_pending",
+                "duplicate_call_id": False,
                 "call_id": call_id,
                 "confirmation_id": conf.confirmation_id,
                 "canonical_action": conf.canonical_action,
@@ -90,14 +271,70 @@ class OpenAIRealtimeSecurityAdapter:
                 "approval_phrase": conf.approval_phrase,
                 "reasons": dec.reasons,
             }
+            self.coordinator.record_turn_and_result(session_id, call_id, req, step_resp)
+            return step_resp
 
-        return {
+        blocked_resp = {
             "type": "conversation.item.create",
+            "execution_state": "blocked",
+            "duplicate_call_id": False,
             "item": {
                 "type": "function_call_output",
                 "call_id": call_id,
                 "output": json.dumps({"status": "blocked", "reasons": dec.reasons}, default=str),
             },
+        }
+        self.coordinator.record_turn_and_result(session_id, call_id, req, blocked_resp)
+        return blocked_resp
+
+    def evaluate_and_execute_plan(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        audio: np.ndarray,
+        sr: int = 16000,
+        session_id: str,
+        source_channel: SourceChannel = SourceChannel.DIRECT_MIC,
+        override_turns: list[tuple[float, float, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Validate an entire planned tool-call sequence upfront via MultiStepPlanFirewall before any step runs."""
+        parsed_reqs: list[ToolCallRequest] = []
+        for idx, ev in enumerate(events):
+            valid, parsed, err = self._validate_and_parse_event(ev)
+            if not valid or parsed is None or parsed.get("ignored"):
+                return {
+                    "plan_allowed": False,
+                    "execution_state": "blocked",
+                    "violations": [err or f"UNSUPPORTED_EVENT_AT_{idx}"],
+                    "step_responses": [],
+                }
+            parsed_reqs.append(ToolCallRequest(tool_name=str(parsed["name"]), arguments=dict(parsed["arguments"])))
+
+        plan_report = self.plan_firewall.evaluate_plan(parsed_reqs, source_channel=source_channel)
+        if plan_report.verdict == "block" or (not plan_report.allowed and plan_report.violations):
+            return {
+                "plan_allowed": False,
+                "execution_state": "blocked",
+                "violations": list(plan_report.violations),
+                "step_responses": [],
+            }
+
+        step_responses = [
+            self.handle_realtime_event(
+                ev,
+                audio=audio,
+                sr=sr,
+                session_id=session_id,
+                source_channel=source_channel,
+                override_turns=override_turns,
+            )
+            for ev in events
+        ]
+        return {
+            "plan_allowed": True,
+            "execution_state": "evaluated",
+            "violations": [],
+            "step_responses": step_responses,
         }
 
 

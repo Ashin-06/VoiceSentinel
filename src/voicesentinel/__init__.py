@@ -5,8 +5,14 @@ from voicesentinel.adapters import (
     LiveKitAgentSecurityHook,
     OpenAIRealtimeSecurityAdapter,
     PipecatFrameSecurityProcessor,
+    PlanSessionCoordinator,
 )
 from voicesentinel.api import create_app, create_sim_app
+from voicesentinel.benchmark.redteam_engine import (
+    RedTeamScenario,
+    RedTeamScenarioEngine,
+    RedTeamSuiteReport,
+)
 from voicesentinel.integrations import (
     StepUpConfirmationFlow,
     VoiceSentinelMiddleware,
@@ -51,7 +57,7 @@ from voicesentinel.policy.token_store import TokenLifecycleStore
 from voicesentinel.policy.tool_registry import ToolRegistry
 from voicesentinel.policy.vishing_guard import VishingChallengeGuard
 
-__version__ = "5.5.0"
+__version__ = "5.6.0"
 
 __all__ = [
     "ActionPolicyRule",
@@ -67,9 +73,13 @@ __all__ = [
     "OpenAIRealtimeSecurityAdapter",
     "PipecatFrameSecurityProcessor",
     "PlanFirewallReport",
+    "PlanSessionCoordinator",
     "PolicyDecision",
     "PolicyReplayDiff",
     "PolicyReplayEngine",
+    "RedTeamScenario",
+    "RedTeamScenarioEngine",
+    "RedTeamSuiteReport",
     "SecureToolExecutor",
     "SourceChannel",
     "SpeakerRegistry",

@@ -1,14 +1,20 @@
-# VoiceSentinel (v5.5)
+# VoiceSentinel (v5.6)
 
 [![CI](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-**Continuous Trust Decay (`ContinuousTrustEnforcer`), Framework Security Adapters (`OpenAIRealtimeSecurityAdapter`, `PipecatFrameSecurityProcessor`, `LiveKitAgentSecurityHook`), Immutable Role History (`VS-44`), Clause-Bound Multilingual Verification (`VS-45`), Crash-Safe Reconciliation (`VS-47`), and Multi-Step Plan Firewall.**
+**Sandboxed Red-Team Scenario Engine (`RedTeamScenarioEngine`), Cross-Turn Realtime Plan Firewall (`VS-48`/`VS-51`), Persistent Multi-Worker Continuous Trust (`VS-49`/`VS-50`), Immutable Role History (`VS-44`), Clause-Bound Multilingual Verification (`VS-45`), and Crash-Safe Reconciliation (`VS-47`).**
 
-> **Research & Deployment Topology Notice:** VoiceSentinel is an experimental security middleware and research prototype. The embedded DuckDB stores support single-host multi-process workers via short-lived connections + retry backoff (`VS-46`); multi-host horizontal replicas should place PostgreSQL/Redis behind the same store interface. Note: the PyPI name `voicesentinel` is occupied by an unrelated package; install from source or git. See [THREAT_MODEL.md](THREAT_MODEL.md).
+> **Research & Deployment Topology Notice:** VoiceSentinel is an experimental security middleware and research prototype. The embedded DuckDB stores support single-host multi-process workers via short-lived connections + retry backoff (`VS-46`/`VS-49`); multi-host horizontal replicas should place PostgreSQL/Redis behind the same store interface. Note: the PyPI name `voicesentinel` is occupied by an unrelated package; install from source or git. See [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ---
+
+## v5.6 Red-Team Engine, Cross-Turn Realtime Plan Firewall & Persistent Trust
+
+- **Voice Agent Red-Team Scenario Engine (`RedTeamScenarioEngine`)**: Executes 9 deterministic sandboxed multi-turn adversarial & benign campaigns (indirect media injection, split structuring, read-then-exfiltrate chains, 900s idle-decay replay, speaker swap, clause spoofing, replay liveness, and duplicate `call_id` double-execution tests) with an isolated sandbox ledger (`attack_success_rate=0.0`, `defense_block_rate=1.0`, `collateral_false_block_rate=0.0`).
+- **Session-Aware Realtime Plan Firewall & Envelope Execution (`VS-48`/`VS-51`)**: `OpenAIRealtimeSecurityAdapter` embeds `PlanSessionCoordinator` to enforce `MultiStepPlanFirewall` across sequential realtime turns (`evaluate_and_execute_plan` & `handle_realtime_event`), validates strict event schemas, deduplicates `call_id` idempotently, and seals `AuthorizedExecutionEnvelope` before `execute_envelope`.
+- **Durable Continuous Trust & Cryptographic Step-Up Re-Auth (`VS-49`/`VS-50`)**: `ContinuousTrustEnforcer` persists session baselines, TTL expirations, and optimistic `session_version` updates in DuckDB (`continuous_trust.duckdb`), keeps internal reset private, and requires a signed, unexpired, confirmation-bound `AuthorizedExecutionEnvelope` in `reauthenticate_owner()`.
 
 ## v5.5 Continuous Trust & Framework Adapter Upgrades
 
