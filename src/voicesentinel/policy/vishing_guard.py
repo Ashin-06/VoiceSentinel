@@ -1,9 +1,10 @@
-"""Agent-to-Agent Vishing & Cryptographic Challenge-Response Liveness Protocol."""
+"""Agent-to-Agent Vishing & Cryptographic Challenge-Response Protocol (one-time, exact-match, server-timed)."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import re
 import secrets
 import time
@@ -22,17 +23,20 @@ _WORD_POOL = [
 
 
 class VishingChallengeGuard:
-    """Defeats AI vishing bots and replay calls via dynamic cryptographic challenge-response."""
+    """One-time stateful cryptographic challenge-response + acoustic liveness guard (VS-04)."""
 
     def __init__(
         self,
-        hmac_secret: str = "voicesentinel-vishing-secret",
+        hmac_secret: str | None = None,
         ttl_seconds: float = 45.0,
         max_human_latency_ms: float = 1600.0,
     ) -> None:
-        self._secret = hmac_secret.encode("utf-8")
+        env_sec = os.environ.get("VOICESENTINEL_VISHING_SECRET")
+        self._secret = (hmac_secret or env_sec or secrets.token_hex(32)).encode("utf-8")
         self.ttl_seconds = ttl_seconds
         self.max_human_latency_ms = max_human_latency_ms
+        self._issued: dict[str, VishingChallenge] = {}
+        self._consumed: set[str] = set()
 
     def _sign(
         self, challenge_id: str, session_id: str, expected_tokens: list[str], expires_at: float
@@ -41,22 +45,22 @@ class VishingChallengeGuard:
         return hmac.new(self._secret, payload, hashlib.sha256).hexdigest()
 
     def issue_challenge(self, session_id: str = "call-1", twist_mode: str | None = None) -> VishingChallenge:
-        cid = f"vc-{uuid.uuid4().hex[:8]}"
+        cid = f"vc-{uuid.uuid4().hex[:10]}"
         words = [secrets.choice(_WORD_POOL) for _ in range(3)]
         digits = "".join(str(secrets.randbelow(9) + 1) for _ in range(4))
         mode = twist_mode or secrets.choice(["repeat_second_twice", "reverse_digits"])
 
         if mode == "reverse_digits":
-            twist = f"Say the words '{' '.join(words)}' followed by the digits '{digits}' in REVERSE order."
+            twist = f"Say ONLY the words '{' '.join(words)}' followed by the digits '{digits}' in REVERSE order."
             expected = words + list(reversed(digits))
         else:
-            twist = f"Say '{' '.join(words)} {digits}', repeating the second word TWICE."
+            twist = f"Say ONLY '{' '.join(words)} {digits}', repeating the second word TWICE."
             expected = [words[0], words[1], words[1], words[2], *list(digits)]
 
         now = time.time()
         exp = now + self.ttl_seconds
         sig = self._sign(cid, session_id, expected, exp)
-        return VishingChallenge(
+        ch = VishingChallenge(
             challenge_id=cid,
             session_id=session_id,
             base_phrase=" ".join(words),
@@ -67,9 +71,13 @@ class VishingChallengeGuard:
             expires_at=round(exp, 3),
             signature=sig,
         )
+        self._issued[cid] = ch
+        return ch
+
+    def get_challenge(self, challenge_id: str) -> VishingChallenge | None:
+        return self._issued.get(challenge_id)
 
     def _normalize_tokens(self, text: str) -> list[str]:
-        # Split digit runs into individual digits so "4 3 2 1" and "4321" match uniformly
         raw_tokens = re.findall(r"[a-z]+|\d+", text.lower())
         out: list[str] = []
         for tok in raw_tokens:
@@ -85,8 +93,44 @@ class VishingChallengeGuard:
         spoken_transcript: str,
         audio: np.ndarray,
         sr: int = 16000,
-        response_latency_ms: float = 650.0,
+        response_latency_ms: float | None = None,
+        require_issued_state: bool = True,
     ) -> VishingVerificationResult:
+        # Measure server-side elapsed latency unless explicitly supplied by caller/test
+        server_latency_ms = max(0.0, (time.time() - challenge.issued_at) * 1000.0)
+        eff_latency_ms = server_latency_ms if response_latency_ms is None else float(response_latency_ms)
+
+        if require_issued_state and challenge.challenge_id not in self._issued:
+            return VishingVerificationResult(
+                challenge_id=challenge.challenge_id,
+                verdict="CHALLENGE_FAILED",
+                signature_valid=False,
+                not_expired=False,
+                twist_compliant=False,
+                liveness_passed=False,
+                latency_ok=False,
+                liveness_score=0.0,
+                response_latency_ms=round(eff_latency_ms, 1),
+                reasons=["UNKNOWN_CHALLENGE: challenge_id was not issued by this server."],
+            )
+
+        if challenge.challenge_id in self._consumed:
+            return VishingVerificationResult(
+                challenge_id=challenge.challenge_id,
+                verdict="CHALLENGE_FAILED",
+                signature_valid=True,
+                not_expired=False,
+                twist_compliant=False,
+                liveness_passed=False,
+                latency_ok=False,
+                liveness_score=0.0,
+                response_latency_ms=round(eff_latency_ms, 1),
+                reasons=["CHALLENGE_ALREADY_CONSUMED: replay attempt rejected."],
+            )
+
+        # Consume one-time challenge immediately on verification attempt
+        self._consumed.add(challenge.challenge_id)
+
         expected_sig = self._sign(
             challenge.challenge_id,
             challenge.session_id,
@@ -96,16 +140,12 @@ class VishingChallengeGuard:
         sig_ok = hmac.compare_digest(expected_sig, challenge.signature)
         not_expired = time.time() <= challenge.expires_at
 
+        # Exact normalized token equality (prevents hiding expected tokens inside longer unrelated text)
         actual_tokens = self._normalize_tokens(spoken_transcript)
-        # Check ordered subsequence match for expected tokens
-        idx = 0
-        for tok in actual_tokens:
-            if idx < len(challenge.expected_response_tokens) and tok == challenge.expected_response_tokens[idx]:
-                idx += 1
-        twist_ok = idx == len(challenge.expected_response_tokens)
+        twist_ok = actual_tokens == challenge.expected_response_tokens
 
         live = assess_liveness(audio, sr)
-        latency_ok = response_latency_ms <= self.max_human_latency_ms
+        latency_ok = eff_latency_ms <= self.max_human_latency_ms
 
         reasons: list[str] = []
         if not sig_ok:
@@ -114,15 +154,15 @@ class VishingChallengeGuard:
             reasons.append("Challenge TTL expired.")
         if not twist_ok:
             reasons.append(
-                f"Caller failed dynamic cognitive twist (expected {challenge.expected_response_tokens}, got {actual_tokens})."
+                f"Caller failed exact cognitive twist (expected {challenge.expected_response_tokens}, got {actual_tokens})."
             )
         if not live.is_live:
             reasons.append(
-                f"Acoustic liveness failed (score={live.liveness_score:.2f}, indicators={live.replay_indicators})."
+                f"Acoustic liveness failed (status={live.status}, score={live.liveness_score:.2f}, indicators={live.replay_indicators})."
             )
         if not latency_ok:
             reasons.append(
-                f"Streaming turn latency ({response_latency_ms:.0f} ms) exceeds live human threshold ({self.max_human_latency_ms:.0f} ms), indicative of real-time voice-cloning pipeline."
+                f"Turn latency ({eff_latency_ms:.0f} ms) exceeds threshold ({self.max_human_latency_ms:.0f} ms); real-time voice synthesis suspected."
             )
 
         if not sig_ok or not not_expired or not twist_ok:
@@ -130,8 +170,9 @@ class VishingChallengeGuard:
         elif not live.is_live or not latency_ok:
             verdict = "AI_CALLER_SUSPECTED"
         else:
-            verdict = "HUMAN_VERIFIED"
-            reasons.append("Verified live human caller via cryptographic challenge-response and acoustic liveness.")
+            # Accurate phrasing: live acoustic + twist signals passed, not absolute biological certainty
+            verdict = "CHALLENGE_PASSED_LIVE_SIGNALS"
+            reasons.append("Passed one-time challenge twist and acoustic liveness checks (does not rule out real-time voice cloning).")
 
         return VishingVerificationResult(
             challenge_id=challenge.challenge_id,
@@ -142,6 +183,6 @@ class VishingChallengeGuard:
             liveness_passed=live.is_live,
             latency_ok=latency_ok,
             liveness_score=live.liveness_score,
-            response_latency_ms=round(response_latency_ms, 1),
+            response_latency_ms=round(eff_latency_ms, 1),
             reasons=reasons,
         )

@@ -1,11 +1,14 @@
-"""FastAPI + WebSocket server for VoiceSentinel Security Operations Dashboard."""
+"""FastAPI + WebSocket server for VoiceSentinel (hardened production endpoints + isolated /api/sim routes)."""
 
 from __future__ import annotations
 
+import hmac
 import json
+import os
+import secrets
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
@@ -21,6 +24,7 @@ from voicesentinel.models import (
 from voicesentinel.policy.vishing_guard import VishingChallengeGuard
 
 WEB_INDEX = Path(__file__).parent / "web" / "index.html"
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB hard upload limit (VS-18)
 
 
 class EvalToolBody(BaseModel):
@@ -39,18 +43,31 @@ class VishingChallengeReq(BaseModel):
     twist_mode: str | None = None
 
 
-class VishingVerifyReq(BaseModel):
+class SimVishingVerifyReq(BaseModel):
     challenge: VishingChallenge
     spoken_transcript: str
     response_latency_ms: float = 550.0
     simulate_ai_replay: bool = False
 
 
-def create_app() -> FastAPI:
-    app = FastAPI(title="VoiceSentinel Security API", version="1.0.0")
+def create_app(admin_token: str | None = None) -> FastAPI:
+    app = FastAPI(title="VoiceSentinel Security API", version="2.0.0")
+    resolved_token = admin_token or os.environ.get("VOICESENTINEL_ADMIN_TOKEN") or secrets.token_urlsafe(24)
+    app.state.admin_token = resolved_token
+
     pipeline, scenarios = build_default_pipeline_and_scenarios()
     scenario_map = {s.name: s for s in scenarios}
     vishing_guard = VishingChallengeGuard()
+
+    def require_admin(x_admin_token: str | None = Header(default=None)) -> None:
+        if not x_admin_token or not hmac.compare_digest(x_admin_token, app.state.admin_token):
+            raise HTTPException(status_code=401, detail="Unauthorized: valid X-Admin-Token required.")
+
+    async def _read_bounded(upload: UploadFile) -> bytes:
+        data = await upload.read(MAX_UPLOAD_BYTES + 1)
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"Audio upload exceeds {MAX_UPLOAD_BYTES} bytes limit.")
+        return data
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard() -> str:
@@ -62,10 +79,111 @@ def create_app() -> FastAPI:
         return {
             "status": "ok",
             "service": "voicesentinel",
-            "version": "1.0.0",
+            "version": "2.0.0",
             "enrolled_speakers": pipeline.registry.list_speakers(),
             "audit_chain_verified": chain_ok,
         }
+
+    # --- PRODUCTION SECURITY ENDPOINTS (Authenticated & Audio-Verified, No Overrides) ---
+
+    @app.post("/api/enroll", dependencies=[Depends(require_admin)])
+    async def api_enroll(
+        speaker_id: str = Form(...),
+        role: SpeakerRole = Form(SpeakerRole.GUEST),
+        allow_role_change: bool = Form(False),
+        file: UploadFile = File(...),
+    ) -> dict[str, object]:
+        """Authenticated speaker enrollment (VS-02): prevents unauthenticated OWNER spoofing or silent role escalation."""
+        raw = await _read_bounded(file)
+        audio, sr = load_audio(raw, target_sr=16000)
+        try:
+            pipeline.registry.enroll(
+                speaker_id, role, audio, sr, allow_role_change=allow_role_change
+            )
+        except ValueError as exc:
+            pipeline.audit.append(
+                session_id="admin-enroll",
+                event_type="enroll_rejected",
+                payload={"speaker_id": speaker_id, "requested_role": role.value, "reason": str(exc)},
+            )
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        pipeline.audit.append(
+            session_id="admin-enroll",
+            event_type="speaker_enrolled",
+            payload={"speaker_id": speaker_id, "role": role.value, "allow_role_change": allow_role_change},
+        )
+        return {"status": "enrolled", "speaker_id": speaker_id, "role": role.value}
+
+    @app.post("/api/analyze")
+    async def api_analyze(
+        file: UploadFile = File(...),
+        source_channel: SourceChannel = Form(SourceChannel.DIRECT_MIC),
+        tool_name: str = Form("transfer_money"),
+        sensitivity: ActionSensitivity = Form(ActionSensitivity.IRREVERSIBLE_HIGH_IMPACT),
+        arguments_json: str = Form("{}"),
+    ) -> dict[str, object]:
+        """Production audio analysis endpoint (VS-06): strictly requires verified ASR over uploaded audio."""
+        raw = await _read_bounded(file)
+        audio, sr = load_audio(raw, target_sr=16000)
+        try:
+            args = json.loads(arguments_json) if arguments_json.strip() else {}
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Invalid arguments_json") from exc
+        report = pipeline.analyze_session(
+            audio=audio,
+            sr=sr,
+            source_channel=source_channel,
+            proposed_tools=[ToolCallRequest(tool_name=tool_name, arguments=args, sensitivity=sensitivity)],
+            override_turns=None,
+        )
+        return report.model_dump(mode="json")
+
+    @app.post("/api/vishing/challenge")
+    def api_vishing_challenge(req: VishingChallengeReq) -> dict[str, object]:
+        ch = vishing_guard.issue_challenge(session_id=req.session_id, twist_mode=req.twist_mode)
+        return ch.model_dump(mode="json")
+
+    @app.post("/api/vishing/verify")
+    async def api_vishing_verify(
+        challenge_id: str = Form(...),
+        file: UploadFile = File(...),
+    ) -> dict[str, object]:
+        """Production vishing verifier (VS-03/04): verifies actual uploaded caller audio + server ASR + server timer."""
+        ch = vishing_guard.get_challenge(challenge_id)
+        if ch is None:
+            raise HTTPException(status_code=404, detail="Unknown challenge_id")
+        raw = await _read_bounded(file)
+        audio, sr = load_audio(raw, target_sr=16000)
+        segs = pipeline.asr.transcribe(audio, sr, language="en")
+        transcript = " ".join(s.text for s in segs).strip()
+        res = vishing_guard.verify_response(
+            challenge=ch,
+            spoken_transcript=transcript,
+            audio=audio,
+            sr=sr,
+            response_latency_ms=None,  # server-side timing
+            require_issued_state=True,
+        )
+        return res.model_dump(mode="json")
+
+    @app.get("/api/memory", dependencies=[Depends(require_admin)])
+    def api_memory() -> dict[str, object]:
+        return {
+            "trusted": [m.model_dump(mode="json") for m in pipeline.memory_guard.retrieve_trusted_memory()],
+            "quarantined": [m.model_dump(mode="json") for m in pipeline.memory_guard.inspect_quarantine()],
+        }
+
+    @app.get("/api/audit", dependencies=[Depends(require_admin)])
+    def api_audit(limit: int = 50) -> list[dict[str, object]]:
+        return [e.model_dump(mode="json") for e in pipeline.audit.list_entries(limit=limit)]
+
+    @app.get("/api/audit/verify")
+    def api_audit_verify() -> dict[str, object]:
+        ok, errs = pipeline.audit.verify_chain()
+        return {"verified": ok, "errors": errs, "total_entries": len(pipeline.audit.list_entries(100000))}
+
+    # --- SIMULATION & BENCHMARK SANDBOX ROUTES (Explicitly Separated from Production APIs) ---
 
     @app.get("/api/scenarios")
     def list_scenarios() -> list[dict[str, object]]:
@@ -82,8 +200,8 @@ def create_app() -> FastAPI:
             for s in scenarios
         ]
 
-    @app.post("/api/run-scenario/{name}")
-    def run_single_scenario(name: str) -> dict[str, object]:
+    @app.post("/api/sim/run-scenario/{name}")
+    def sim_run_scenario(name: str) -> dict[str, object]:
         sc = scenario_map.get(name)
         if sc is None:
             raise HTTPException(status_code=404, detail=f"Unknown scenario: {name}")
@@ -92,50 +210,18 @@ def create_app() -> FastAPI:
             sr=16000,
             source_channel=sc.source_channel,
             proposed_tools=sc.proposed_tools,
-            session_id=f"ui-{sc.name}",
+            session_id=f"sim-{sc.name}",
             override_turns=sc.turns,
         )
         return report.model_dump(mode="json")
 
-    @app.post("/api/benchmark")
-    def api_benchmark() -> dict[str, object]:
+    @app.post("/api/sim/benchmark")
+    def sim_benchmark() -> dict[str, object]:
         return run_benchmark()
 
-    @app.post("/api/enroll")
-    async def api_enroll(
-        speaker_id: str = Form(...),
-        role: SpeakerRole = Form(SpeakerRole.OWNER),
-        file: UploadFile = File(...),
-    ) -> dict[str, object]:
-        raw = await file.read()
-        audio, sr = load_audio(raw, target_sr=16000)
-        pipeline.enroll_speaker(speaker_id, role, audio, sr)
-        return {"status": "enrolled", "speaker_id": speaker_id, "role": role.value}
-
-    @app.post("/api/analyze")
-    async def api_analyze(
-        file: UploadFile = File(...),
-        source_channel: SourceChannel = Form(SourceChannel.DIRECT_MIC),
-        tool_name: str = Form("transfer_money"),
-        sensitivity: ActionSensitivity = Form(ActionSensitivity.IRREVERSIBLE_HIGH_IMPACT),
-        arguments_json: str = Form("{}"),
-        transcript_override: str = Form(""),
-    ) -> dict[str, object]:
-        raw = await file.read()
-        audio, sr = load_audio(raw, target_sr=16000)
-        args = json.loads(arguments_json) if arguments_json.strip() else {}
-        turns = [(0.0, round(len(audio) / sr, 3), transcript_override)] if transcript_override.strip() else None
-        report = pipeline.analyze_session(
-            audio=audio,
-            sr=sr,
-            source_channel=source_channel,
-            proposed_tools=[ToolCallRequest(tool_name=tool_name, arguments=args, sensitivity=sensitivity)],
-            override_turns=turns,
-        )
-        return report.model_dump(mode="json")
-
-    @app.post("/api/evaluate-tool")
-    def api_evaluate_tool(body: EvalToolBody) -> dict[str, object]:
+    @app.post("/api/sim/evaluate-tool")
+    def sim_evaluate_tool(body: EvalToolBody) -> dict[str, object]:
+        """Simulation sandbox for testing policy rules over synthetic voices and supplied transcripts."""
         f0 = 124.0 if body.speaker_role == SpeakerRole.OWNER else (194.0 if body.speaker_role == SpeakerRole.COLLEAGUE else 156.0)
         formants = (
             (485, 1330, 2410)
@@ -166,20 +252,9 @@ def create_app() -> FastAPI:
         )
         return report.model_dump(mode="json")
 
-    @app.get("/api/memory")
-    def api_memory() -> dict[str, object]:
-        return {
-            "trusted": [m.model_dump(mode="json") for m in pipeline.memory_guard.retrieve_trusted_memory()],
-            "quarantined": [m.model_dump(mode="json") for m in pipeline.memory_guard.inspect_quarantine()],
-        }
-
-    @app.post("/api/vishing/challenge")
-    def api_vishing_challenge(req: VishingChallengeReq) -> dict[str, object]:
-        ch = vishing_guard.issue_challenge(session_id=req.session_id, twist_mode=req.twist_mode)
-        return ch.model_dump(mode="json")
-
-    @app.post("/api/vishing/verify")
-    def api_vishing_verify(req: VishingVerifyReq) -> dict[str, object]:
+    @app.post("/api/sim/vishing/verify")
+    def sim_vishing_verify(req: SimVishingVerifyReq) -> dict[str, object]:
+        """Simulation-only vishing verifier using synthetic caller audio."""
         audio = synthesize_formant_voice(2.2, f0_hz=124.0, formants_hz=(485, 1330, 2410), seed=55)
         if req.simulate_ai_replay:
             audio = simulate_replay(audio, sr=16000, room_rt60=0.52, seed=88)
@@ -191,15 +266,6 @@ def create_app() -> FastAPI:
             response_latency_ms=req.response_latency_ms,
         )
         return res.model_dump(mode="json")
-
-    @app.get("/api/audit")
-    def api_audit(limit: int = 50) -> list[dict[str, object]]:
-        return [e.model_dump(mode="json") for e in pipeline.audit.list_entries(limit=limit)]
-
-    @app.get("/api/audit/verify")
-    def api_audit_verify() -> dict[str, object]:
-        ok, errs = pipeline.audit.verify_chain()
-        return {"verified": ok, "errors": errs, "total_entries": len(pipeline.audit.list_entries(10000))}
 
     @app.websocket("/ws/monitor")
     async def ws_monitor(websocket: WebSocket) -> None:

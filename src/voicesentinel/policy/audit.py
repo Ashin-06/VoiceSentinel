@@ -1,10 +1,13 @@
-"""Tamper-evident HMAC-chained DuckDB forensic audit ledger."""
+"""Tamper-evident HMAC-chained DuckDB forensic audit ledger (thread-safe, paginated, no hardcoded key)."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import os
+import secrets
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,15 +26,24 @@ class AuditLedger:
     def __init__(
         self,
         db_path: str | Path = ":memory:",
-        hmac_secret: str = "voicesentinel-dev-secret-key",
+        hmac_secret: str | None = None,
     ) -> None:
         self.db_path = str(db_path)
         self._is_memory = self.db_path == ":memory:"
-        self._secret = hmac_secret.encode("utf-8")
+        env_secret = os.environ.get("VOICESENTINEL_AUDIT_SECRET")
+        if hmac_secret is not None:
+            resolved = hmac_secret
+            self.secret_source = "explicit"
+        elif env_secret:
+            resolved = env_secret
+            self.secret_source = "env"
+        else:
+            resolved = secrets.token_hex(32)
+            self.secret_source = "ephemeral_random"
+        self._secret = resolved.encode("utf-8")
+        self._lock = threading.Lock()
         if not self._is_memory:
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        # Keep persistent connection only for :memory: DB; open/close per call for file DBs
-        # to avoid Windows file lock issues.
         self._mem_conn = duckdb.connect(":memory:") if self._is_memory else None
         self._init_schema()
 
@@ -71,22 +83,23 @@ class AuditLedger:
     def append(self, session_id: str, event_type: str, payload: dict[str, Any]) -> AuditEntry:
         payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
         ts = datetime.now(timezone.utc).isoformat()
-        with self._conn() as con:
-            row = con.execute(
-                "SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1"
-            ).fetchone()
-            if row is None:
-                seq = 1
-                prev_hash = GENESIS_HASH
-            else:
-                seq = int(row[0]) + 1
-                prev_hash = str(row[1])
+        with self._lock:
+            with self._conn() as con:
+                row = con.execute(
+                    "SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                if row is None:
+                    seq = 1
+                    prev_hash = GENESIS_HASH
+                else:
+                    seq = int(row[0]) + 1
+                    prev_hash = str(row[1])
 
-            entry_hash = self._compute_hash(seq, ts, session_id, event_type, payload_json, prev_hash)
-            con.execute(
-                "INSERT INTO audit_logs VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [seq, ts, session_id, event_type, payload_json, prev_hash, entry_hash],
-            )
+                entry_hash = self._compute_hash(seq, ts, session_id, event_type, payload_json, prev_hash)
+                con.execute(
+                    "INSERT INTO audit_logs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [seq, ts, session_id, event_type, payload_json, prev_hash, entry_hash],
+                )
         return AuditEntry(
             seq=seq,
             timestamp=ts,
@@ -97,12 +110,12 @@ class AuditLedger:
             entry_hash=entry_hash,
         )
 
-    def list_entries(self, limit: int = 100) -> list[AuditEntry]:
-        with self._conn() as con:
+    def list_entries(self, limit: int = 100, offset: int = 0) -> list[AuditEntry]:
+        with self._lock, self._conn() as con:
             rows = con.execute(
                 "SELECT seq, timestamp, session_id, event_type, payload_json, prev_hash, entry_hash "
-                "FROM audit_logs ORDER BY seq ASC LIMIT ?",
-                [limit],
+                "FROM audit_logs ORDER BY seq ASC LIMIT ? OFFSET ?",
+                [limit, offset],
             ).fetchall()
         return [
             AuditEntry(
@@ -117,34 +130,42 @@ class AuditLedger:
             for r in rows
         ]
 
-    def verify_chain(self) -> tuple[bool, list[str]]:
-        """Recompute all HMAC hashes and links to detect tampering, deletion, or reordering."""
-        entries = self.list_entries(limit=100_000)
+    def verify_chain(self, batch_size: int = 5000) -> tuple[bool, list[str]]:
+        """Recompute all HMAC hashes and links across the full table via paginated scans (VS-16)."""
         errors: list[str] = []
         expected_prev = GENESIS_HASH
         expected_seq = 1
+        offset = 0
 
-        for entry in entries:
-            if entry.seq != expected_seq:
-                errors.append(f"Sequence gap/mismatch at seq={entry.seq} (expected {expected_seq})")
-            if entry.prev_hash != expected_prev:
-                errors.append(f"Broken prev_hash link at seq={entry.seq}")
-            recomputed = self._compute_hash(
-                entry.seq,
-                entry.timestamp,
-                entry.session_id,
-                entry.event_type,
-                entry.payload_json,
-                entry.prev_hash,
-            )
-            if not hmac.compare_digest(recomputed, entry.entry_hash):
-                errors.append(f"HMAC signature mismatch at seq={entry.seq} (payload or metadata tampered)")
-            expected_prev = entry.entry_hash
-            expected_seq = entry.seq + 1
+        while True:
+            entries = self.list_entries(limit=batch_size, offset=offset)
+            if not entries:
+                break
+            for entry in entries:
+                if entry.seq != expected_seq:
+                    errors.append(f"Sequence gap/mismatch at seq={entry.seq} (expected {expected_seq})")
+                if entry.prev_hash != expected_prev:
+                    errors.append(f"Broken prev_hash link at seq={entry.seq}")
+                recomputed = self._compute_hash(
+                    entry.seq,
+                    entry.timestamp,
+                    entry.session_id,
+                    entry.event_type,
+                    entry.payload_json,
+                    entry.prev_hash,
+                )
+                if not hmac.compare_digest(recomputed, entry.entry_hash):
+                    errors.append(f"HMAC signature mismatch at seq={entry.seq} (payload or metadata tampered)")
+                expected_prev = entry.entry_hash
+                expected_seq = entry.seq + 1
+            if len(entries) < batch_size:
+                break
+            offset += batch_size
 
         return (len(errors) == 0), errors
 
     def close(self) -> None:
-        if self._mem_conn is not None:
-            self._mem_conn.close()
-            self._mem_conn = None
+        with self._lock:
+            if self._mem_conn is not None:
+                self._mem_conn.close()
+                self._mem_conn = None

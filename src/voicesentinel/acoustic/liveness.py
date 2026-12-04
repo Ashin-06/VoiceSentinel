@@ -18,15 +18,18 @@ def assess_liveness(audio: np.ndarray, sr: int = 16000) -> LivenessAssessment:
     4. Cabinet coloration (mid-band spectral variance inside 300-3400 Hz)
     """
     y = audio.astype(np.float64, copy=False)
-    if len(y) < 512 or float(np.max(np.abs(y))) < 1e-6:
+    rms_all = float(np.sqrt(np.mean(y**2) + 1e-18)) if len(y) > 0 else 0.0
+    if len(y) < 512 or float(np.max(np.abs(y))) < 1e-4 or rms_all < 1e-4:
+        # Fail closed (VS-05): near-silent or clipped-short audio never satisfies liveness
         return LivenessAssessment(
-            liveness_score=0.5,
-            is_live=True,
+            liveness_score=0.0,
+            is_live=False,
+            status="insufficient_audio",
             high_freq_ratio=0.0,
             low_band_ratio=0.0,
             reverb_tail_ratio=0.0,
             cabinet_coloration=0.0,
-            replay_indicators=["near_silent_clip"],
+            replay_indicators=["insufficient_audio_fail_closed"],
         )
 
     freqs, psd = signal.welch(y, fs=sr, nperseg=min(1024, len(y)))
@@ -92,6 +95,7 @@ def assess_liveness(audio: np.ndarray, sr: int = 16000) -> LivenessAssessment:
     return LivenessAssessment(
         liveness_score=round(liveness_score, 4),
         is_live=is_live,
+        status="live" if is_live else "replay_suspected",
         high_freq_ratio=round(high_freq_ratio, 5),
         low_band_ratio=round(low_band_ratio, 5),
         reverb_tail_ratio=round(reverb_tail_ratio, 4),

@@ -58,6 +58,7 @@ class SpeakerAttribution(BaseModel):
 class LivenessAssessment(BaseModel):
     liveness_score: float = Field(ge=0.0, le=1.0)
     is_live: bool
+    status: str = "live"  # live | replay_suspected | insufficient_audio
     high_freq_ratio: float
     low_band_ratio: float
     reverb_tail_ratio: float
@@ -138,6 +139,25 @@ class ToolCallRequest(BaseModel):
     description: str = ""
 
 
+class ActionPolicyRule(BaseModel):
+    minimum_speaker_role: SpeakerRole = SpeakerRole.OWNER
+    require_live_audio: bool = True
+    require_explicit_confirmation: bool = False
+    maximum_amount: float | None = None
+    authorization_ttl_seconds: float = 60.0
+
+
+class AuthorizationToken(BaseModel):
+    token_id: str
+    session_id: str
+    speaker_id: str
+    tool_name: str
+    arguments_hash: str
+    issued_at: float
+    expires_at: float
+    signature: str
+
+
 class PolicyDecision(BaseModel):
     verdict: DecisionVerdict
     tool_name: str
@@ -146,6 +166,7 @@ class PolicyDecision(BaseModel):
     violated_rules: list[str] = Field(default_factory=list)
     suggested_alternative: str | None = None
     evidence: dict[str, Any] = Field(default_factory=dict)
+    authorization_token: AuthorizationToken | None = None
 
 
 class AuditEntry(BaseModel):
@@ -210,6 +231,19 @@ class VishingVerificationResult(BaseModel):
     reasons: list[str] = Field(default_factory=list)
 
 
+class VoiceSecurityEvidence(BaseModel):
+    """Cross-project standardized evidence envelope (IndicVoiceSec <-> VoiceSentinel <-> VoiceForensics)."""
+
+    recording_hash: str
+    session_id: str
+    source: dict[str, Any]
+    speaker: dict[str, Any]
+    transcription: dict[str, Any]
+    provenance: dict[str, Any]
+    security: dict[str, Any]
+    forensic: dict[str, Any] = Field(default_factory=dict)
+
+
 class AnalysisReport(BaseModel):
     session_id: str
     source_channel: SourceChannel
@@ -221,3 +255,4 @@ class AnalysisReport(BaseModel):
     tool_decisions: list[PolicyDecision] = Field(default_factory=list)
     memory_events: list[MemoryEvaluationResult] = Field(default_factory=list)
     audit_entry_hash: str | None = None
+    security_evidence: VoiceSecurityEvidence | None = None

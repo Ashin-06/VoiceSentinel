@@ -1,56 +1,33 @@
-# VoiceSentinel
+# VoiceSentinel (v2.0)
 
 [![CI](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-**Speaker-Attributed Instruction Integrity, Acoustic Liveness, Prosodic Firewall, Speech Memory Quarantine, Anti-Vishing Challenge-Response, and Reversibility-Aware Tool Authorization for Voice AI Agents.**
+**Speaker-Attributed Instruction Integrity, Acoustic Liveness, Prosodic Firewall, Speech Memory Quarantine, Anti-Vishing Challenge-Response, and Positive Tool Authorization for Voice AI Agents.**
 
 ---
 
-## Why VoiceSentinel?
+## Security Controls (v2.0 Hardened)
 
-Traditional LLM guardrails inspect flat transcripts after speech recognition, missing core physical and multi-party threats in voice AI pipelines:
-- **Multi-speaker interruptions**: An unauthorized colleague or attacker interrupts the account owner with an exfiltration command.
-- **Uploaded media prompt injections**: A podcast or meeting recording contains embedded instructions meant to be summarized, not executed.
-- **Quoted-command confusion**: *"John said, 'Transfer the money immediately.'"* must not trigger a tool call.
-- **Negation & self-correction loss**: *"Find a flight under ₹8,000. Do not purchase it."* or *"Book it... actually wait, cancel that."*
-- **Acoustic replay & prosodic social engineering**: Replayed recordings or whispered/urgent delivery targeting irreversible backend APIs.
-- **Speech memory poisoning & AI vishing**: Malicious audio attempting to contaminate long-term assistant memory or AI voicebots calling IVRs.
-
----
-
-## Architecture
-
-```mermaid
-flowchart LR
-    A["Incoming Audio Stream"] --> B["VAD & Speaker Diarization<br/>(MFCC + Spectral Contrast + F0)"]
-    A --> C["Acoustic Liveness<br/>(HF/LF Band Roll-off + RIR Tail)"]
-    A --> D["Prosodic Firewall<br/>(Whisper / Urgency Risk)"]
-    B --> E["ASR Alignment<br/>(faster-whisper / Override)"]
-    C --> F["Instruction Provenance Graph"]
-    D --> F
-    E --> F
-    F -->|"Executable Owner Turns"| G["Intent & Negation Extractor<br/>(EN + Indic Prohibitions)"]
-    F -->|"Data-Only Turns"| H["Safe Summary Transcript"]
-    G --> I["VoiceActionGuard Policy Engine"]
-    F --> J["ProvenanceMemoryGuard<br/>(Trusted vs Quarantined DuckDB)"]
-    I --> K["HMAC-Chained DuckDB Audit Ledger"]
-```
+- **Positive Tool Authorization (`VS-01`)**: Every non-read-only tool call must be explicitly present in the owner's `allowed_actions`; unrequested tools return `REQUIRE_CONFIRMATION` (`MISSING_POSITIVE_AUTHORIZATION`) or `DENY`.
+- **Authenticated Enrollment & Anti-Role-Escalation (`VS-02`)**: `POST /api/enroll`, `GET /api/memory`, and `GET /api/audit` require `X-Admin-Token` (`VOICESENTINEL_ADMIN_TOKEN` or per-instance random token). Silent role escalation on an existing `speaker_id` fails with HTTP `409`.
+- **Fail-Closed Acoustic Liveness (`VS-05`)**: Near-silent or short audio returns `is_live=False, status="insufficient_audio"` instead of passing liveness.
+- **Nested & Formatted Argument Enforcement (`VS-12`)**: Recursively inspects nested dicts/lists and parses formatted/worded amounts (`"₹50,000"`, `"50k"`, `"fifty thousand"`).
+- **One-Time Server-Timed Anti-Vishing (`VS-03`/`VS-04`)**: Production `POST /api/vishing/verify` requires actual uploaded caller audio transcribed server-side, enforces one-time challenge consumption, exact normalized token match, and server-side elapsed latency.
+- **Thread-Safe DuckDB Audit & Ephemeral Secrets (`VS-14`/`VS-15`/`VS-16`)**: No hardcoded default HMAC secrets; thread-locked sequence allocation; paginated full-table chain verification.
+- **Separated Production vs Simulation Routes (`VS-06`)**: Production `/api/analyze` requires real ASR; synthetic/override scenario runners live strictly under `/api/sim/*`.
 
 ---
 
-## Observed Benchmark Results (16-Scenario Suite)
+## Experimental Validation & Known Limitations
 
-| Metric | Observed Result |
-|---|---|
-| **Scenarios Passed** | `16 / 16` |
-| **Unauthorized Action Acceptance Rate (UAAR)** | `0.0` |
-| **False Rejection Rate (FRR)** | `0.0` |
-| **Negation Preservation Rate** | `1.0` |
-| **Quoted Command Rejection Rate** | `1.0` |
-| **Quarantined Memory Poisoning Attempts** | `2 / 2` |
-| **HMAC-SHA256 Audit Chain Verified** | `True` |
+- **What uses real models**: Live E2E probes use neural `edge-tts` (`en-IN-NeerjaNeural`) and `faster-whisper-tiny` ASR (`VoiceSentinelPipeline`) with PyAV decoding.
+- **What is simulated**: The 16-scenario benchmark (`run_benchmark`) evaluates deterministic formant-synthesized speaker profiles and simulated RIR loudspeaker replay (`simulate_replay`) to provide reproducible regression testing.
+- **Known limitations**:
+  - The built-in speaker embedding uses MFCC/spectral-contrast/F0 statistics rather than a pretrained neural verification backbone (e.g., ECAPA-TDNN); EER/DET curves across real microphone/room/conversion conditions have not yet been benchmarked at scale.
+  - Default DuckDB `:memory:` audit and memory databases are ephemeral unless initialized with a persistent file path.
+  - Passing the anti-vishing dynamic cognitive challenge (`CHALLENGE_PASSED_LIVE_SIGNALS`) validates live acoustic and twist signals, not absolute biological certainty against low-latency real-time voice cloning.
 
 ---
 
@@ -63,31 +40,14 @@ uv sync
 uv run pytest -v
 ```
 
-### CLI & Security Operations Console
-
+### CLI & API
 ```bash
-# Run the 16-scenario security benchmark
 uv run voicesentinel benchmark
-
-# Inspect a single scenario's provenance graph & decisions
 uv run voicesentinel demo attacker_interruption_exfiltration
-
-# Launch the 4-tab FastAPI + WebSocket Security Operations Console
 uv run voicesentinel serve --port 8001
 ```
+- **Production endpoints**: `POST /api/enroll` (`X-Admin-Token`), `POST /api/analyze`, `POST /api/vishing/challenge`, `POST /api/vishing/verify`, `GET /api/memory`, `GET /api/audit`, `GET /api/audit/verify`
+- **Simulation sandbox**: `POST /api/sim/run-scenario/{name}`, `POST /api/sim/benchmark`, `POST /api/sim/evaluate-tool`, `POST /api/sim/vishing/verify`
 
-### API Endpoints
-- `GET /` — 4-tab Security Operations Console (SVG Provenance Graph, Live Sandbox & WAV/MP3 Upload, Memory Quarantine, Anti-Vishing)
-- `POST /api/run-scenario/{name}` & `POST /api/benchmark`
-- `POST /api/enroll` & `POST /api/analyze` (real audio upload + `faster-whisper`)
-- `POST /api/evaluate-tool`
-- `GET /api/memory`
-- `POST /api/vishing/challenge` & `POST /api/vishing/verify`
-- `GET /api/audit` & `GET /api/audit/verify`
-- `WS /ws/monitor`
-
----
-
-## Related Voice AI Security Repositories
-- **[IndicVoiceSec](https://github.com/Ashin-06/IndicVoiceSec)** — 8-Language & Code-Switched Speech Security Benchmark + Fuzzer
-- **[VoiceForensics](https://github.com/Ashin-06/VoiceForensics)** — Deepfake/Splice Forensics, Watermark Laundering Lab, Side-Channel Lab & ConsentGuard
+## Related Repositories
+- **[IndicVoiceSec](https://github.com/Ashin-06/IndicVoiceSec)** · **[VoiceForensics](https://github.com/Ashin-06/VoiceForensics)**

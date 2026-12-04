@@ -14,9 +14,11 @@ from voicesentinel.models import (
     AnalysisReport,
     MemoryEvaluationResult,
     SourceChannel,
+    SpeakerAttribution,
     SpeakerRole,
     SpeechSegment,
     ToolCallRequest,
+    VoiceSecurityEvidence,
 )
 from voicesentinel.policy.audit import AuditLedger
 from voicesentinel.policy.engine import VoiceActionGuard
@@ -97,20 +99,26 @@ class VoiceSentinelPipeline:
                     for seg in asr_segs
                 ]
 
-            # Assign each ASR segment exclusively to the speaker turn with maximum temporal overlap
-            # so a single utterance is never duplicated across adjacent turns.
+            # Assign each ASR segment exclusively to the speaker turn with sufficient temporal overlap (VS-09).
+            # Segments failing the minimum overlap threshold are explicitly routed to an UNKNOWN turn.
             turn_texts: list[list[str]] = [[] for _ in attrs]
+            unassigned_asr: list[tuple[float, float, str]] = []
             for a_seg in asr_segs:
+                a_dur = max(a_seg.end_s - a_seg.start_s, 1e-3)
                 if not attrs:
+                    unassigned_asr.append((a_seg.start_s, a_seg.end_s, a_seg.text))
                     continue
-                best_idx = 0
+                best_idx = -1
                 best_ov = -1.0
                 for t_idx, attr in enumerate(attrs):
                     ov = min(a_seg.end_s, attr.end_s) - max(a_seg.start_s, attr.start_s)
                     if ov > best_ov:
                         best_ov = ov
                         best_idx = t_idx
-                turn_texts[best_idx].append(a_seg.text)
+                if best_idx >= 0 and (best_ov >= 0.15 or best_ov >= 0.25 * a_dur):
+                    turn_texts[best_idx].append(a_seg.text)
+                else:
+                    unassigned_asr.append((a_seg.start_s, a_seg.end_s, a_seg.text))
 
             segments = []
             for idx, attr in enumerate(attrs):
@@ -129,6 +137,31 @@ class VoiceSentinelPipeline:
                         attribution=attr,
                         liveness=live,
                         prosody=pros,
+                    )
+                )
+
+            for u_start, u_end, u_txt in unassigned_asr:
+                s_idx = max(0, int(u_start * sr))
+                e_idx = min(len(audio), int(u_end * sr))
+                chunk = audio[s_idx:e_idx]
+                segments.append(
+                    SpeechSegment(
+                        segment_id=f"seg_unassigned_{len(segments)}",
+                        start_s=u_start,
+                        end_s=u_end,
+                        text=u_txt.strip(),
+                        attribution=SpeakerAttribution(
+                            start_s=u_start,
+                            end_s=u_end,
+                            speaker_id="unknown_unaligned",
+                            role=SpeakerRole.UNKNOWN,
+                            similarity=0.0,
+                            confidence=0.0,
+                            margin=0.0,
+                            low_confidence=True,
+                        ),
+                        liveness=assess_liveness(chunk, sr),
+                        prosody=assess_prosody(chunk, sr),
                     )
                 )
 
@@ -176,6 +209,34 @@ class VoiceSentinelPipeline:
             },
         )
 
+        import hashlib
+
+        rec_hash = hashlib.sha256(audio.astype(np.float32, copy=False).tobytes()).hexdigest()
+        evidence = VoiceSecurityEvidence(
+            recording_hash=f"sha256:{rec_hash}",
+            session_id=sid,
+            source={"channel": source_channel.value, "sample_rate": sr, "duration_s": duration_s},
+            speaker={
+                "speakers": [s.attribution.speaker_id for s in segments],
+                "roles": [s.attribution.role.value for s in segments],
+            },
+            transcription={
+                "model": self.asr.name if override_turns is None else "simulation_override",
+                "segments": [{"start_s": s.start_s, "end_s": s.end_s, "text": s.text} for s in segments],
+            },
+            provenance={
+                "trusted_count": len(provenance.trusted_instructions),
+                "untrusted_count": len(provenance.untrusted_segments),
+            },
+            security={
+                "decisions": [
+                    {"tool": d.tool_name, "verdict": d.verdict.value, "violated_rules": d.violated_rules}
+                    for d in decisions
+                ],
+                "memory_quarantined": sum(1 for m in memory_events if m.quarantined),
+            },
+        )
+
         return AnalysisReport(
             session_id=sid,
             source_channel=source_channel,
@@ -187,4 +248,5 @@ class VoiceSentinelPipeline:
             tool_decisions=decisions,
             memory_events=memory_events,
             audit_entry_hash=audit_entry.entry_hash,
+            security_evidence=evidence,
         )

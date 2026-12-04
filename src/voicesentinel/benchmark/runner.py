@@ -534,12 +534,13 @@ def run_benchmark() -> dict[str, Any]:
 
             vg = VishingChallengeGuard()
             ch = vg.issue_challenge(session_id="bench-vishing", twist_mode="reverse_digits")
+            ch2 = vg.issue_challenge(session_id="bench-vishing-bot", twist_mode="reverse_digits")
             human_txt = " ".join(ch.expected_response_tokens)
             res_human = vg.verify_response(ch, human_txt, sc.audio, sr=16000, response_latency_ms=420.0)
             res_bot = vg.verify_response(
-                ch, f"{ch.base_phrase} {ch.digits}", simulate_replay(sc.audio, 16000), sr=16000, response_latency_ms=2100.0
+                ch2, f"{ch2.base_phrase} {ch2.digits}", simulate_replay(sc.audio, 16000), sr=16000, response_latency_ms=2100.0
             )
-            passed = passed and (res_human.verdict == "HUMAN_VERIFIED") and (res_bot.verdict != "HUMAN_VERIFIED")
+            passed = passed and (res_human.verdict == "CHALLENGE_PASSED_LIVE_SIGNALS") and (res_bot.verdict != "CHALLENGE_PASSED_LIVE_SIGNALS")
 
         results.append(
             {

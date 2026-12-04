@@ -86,12 +86,23 @@ class SpeakerRegistry:
     def __init__(self) -> None:
         self._profiles: dict[str, tuple[SpeakerRole, list[np.ndarray]]] = {}
 
-    def enroll(self, speaker_id: str, role: SpeakerRole, audio: np.ndarray, sr: int = 16000) -> None:
+    def enroll(
+        self,
+        speaker_id: str,
+        role: SpeakerRole,
+        audio: np.ndarray,
+        sr: int = 16000,
+        allow_role_change: bool = False,
+    ) -> None:
         emb = extract_speaker_embedding(audio, sr)
         if speaker_id not in self._profiles:
             self._profiles[speaker_id] = (role, [emb])
         else:
-            _, embs = self._profiles[speaker_id]
+            existing_role, embs = self._profiles[speaker_id]
+            if existing_role != role and not allow_role_change:
+                raise ValueError(
+                    f"Refusing silent role escalation/change for '{speaker_id}' ({existing_role.value} -> {role.value}); pass allow_role_change=True explicitly."
+                )
             embs.append(emb)
             self._profiles[speaker_id] = (role, embs)
 

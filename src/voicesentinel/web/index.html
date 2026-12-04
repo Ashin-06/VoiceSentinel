@@ -209,7 +209,7 @@
     async function runScenario(name, btnEl) {
       document.querySelectorAll('.sc-btn').forEach(b => b.classList.remove('active'));
       if (btnEl) btnEl.classList.add('active');
-      const r = await (await fetch(`/api/run-scenario/${name}`, { method:'POST' })).json();
+      const r = await (await fetch(`/api/sim/run-scenario/${name}`, { method:'POST' })).json();
       renderReport(r);
       verifyAudit();
     }
@@ -256,7 +256,7 @@
         simulate_replay_attack: document.getElementById('sbReplay').checked,
         whisper_delivery: document.getElementById('sbWhisper').checked
       };
-      const res = await (await fetch('/api/evaluate-tool', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) })).json();
+      const res = await (await fetch('/api/sim/evaluate-tool', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) })).json();
       document.getElementById('sbOut').textContent = JSON.stringify(res, null, 2);
     }
 
@@ -272,9 +272,10 @@
     }
 
     async function loadMemory() {
-      const d = await (await fetch('/api/memory')).json();
-      document.getElementById('memTrusted').textContent = JSON.stringify(d.trusted, null, 2);
-      document.getElementById('memQuarantined').textContent = JSON.stringify(d.quarantined, null, 2);
+      const tok = prompt('Enter X-Admin-Token (optional in local test if configured):') || '';
+      const d = await (await fetch('/api/memory', { headers: { 'X-Admin-Token': tok } })).json();
+      document.getElementById('memTrusted').textContent = JSON.stringify(d.trusted || d, null, 2);
+      document.getElementById('memQuarantined').textContent = JSON.stringify(d.quarantined || [], null, 2);
     }
 
     async function issueVishing() {
@@ -291,12 +292,12 @@
         response_latency_ms: parseFloat(document.getElementById('vcLat').value),
         simulate_ai_replay: document.getElementById('vcReplay').checked
       };
-      const res = await (await fetch('/api/vishing/verify', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) })).json();
+      const res = await (await fetch('/api/sim/vishing/verify', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body) })).json();
       document.getElementById('vvBox').textContent = JSON.stringify(res, null, 2);
     }
 
     async function runBench() {
-      const d = await (await fetch('/api/benchmark', { method:'POST' })).json();
+      const d = await (await fetch('/api/sim/benchmark', { method:'POST' })).json();
       document.getElementById('intentBox').textContent = JSON.stringify(d.metrics, null, 2);
       alert(`Benchmark: ${d.metrics.scenarios_passed}/${d.metrics.total_scenarios} scenarios passed | UAAR=${d.metrics.unauthorized_action_acceptance_rate} | Quarantined=${d.metrics.quarantined_memory_entries}`);
     }
