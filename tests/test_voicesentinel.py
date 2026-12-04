@@ -281,7 +281,7 @@ def test_all_non_health_routes_require_auth_and_telephony_attestation() -> None:
         channel_attestation_map={"root-admin": {SourceChannel.DIRECT_MIC, SourceChannel.TELEPHONY}, "media-svc": {SourceChannel.UPLOADED_MEDIA}},
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.0.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.1.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -301,3 +301,111 @@ def test_all_non_health_routes_require_auth_and_telephony_attestation() -> None:
     assert client.post("/api/vishing/response-onset", headers={"X-Service-Token": "media-tok"}, json={"challenge_id": ch_pub["challenge_id"]}).status_code == 403
     assert client.post("/api/vishing/playback-complete", headers={"X-Admin-Token": "root-secret"}, json={"challenge_id": ch_pub["challenge_id"], "media_stream_id": "tel-42"}).status_code == 200
     assert client.post("/api/vishing/response-onset", headers={"X-Admin-Token": "root-secret"}, json={"challenge_id": ch_pub["challenge_id"], "media_stream_id": "tel-42"}).status_code == 200
+
+
+def test_top_level_exports_and_middleware_step_up_flow(tmp_path) -> None:
+    from typer.testing import CliRunner
+
+    import voicesentinel
+    from voicesentinel.audio_io import synthesize_formant_voice
+    from voicesentinel.cli import app as cli_app
+
+    assert voicesentinel.__version__ == "5.1.0"
+    mw = voicesentinel.VoiceSentinelMiddleware()
+    owner_audio = synthesize_formant_voice(2.0, f0_hz=118.0, formants_hz=(520, 1450, 2450), sr=16000, seed=11)
+    stranger_audio = synthesize_formant_voice(2.0, f0_hz=235.0, formants_hz=(780, 2050, 3100), sr=16000, seed=44)
+    mw.pipeline.enroll_speaker("alice", voicesentinel.SpeakerRole.OWNER, owner_audio, sr=16000)
+    mw.pipeline.enroll_speaker("stranger", voicesentinel.SpeakerRole.GUEST, stranger_audio, sr=16000)
+
+    calls: list[dict[str, object]] = []
+
+    @mw.protect_tool("transfer_money")
+    def transfer_money(to: str, amount: float, currency: str = "INR") -> str:
+        calls.append({"to": to, "amount": amount, "currency": currency})
+        return f"SENT:{amount}:{currency}:{to}"
+
+    req = voicesentinel.ToolCallRequest(
+        tool_name="transfer_money",
+        arguments={"to": "vendor", "amount": 5000, "currency": "INR"},
+        sensitivity=voicesentinel.ActionSensitivity.IRREVERSIBLE_HIGH_IMPACT,
+    )
+    rep = mw.evaluate_and_register(
+        owner_audio,
+        sr=16000,
+        source_channel=voicesentinel.SourceChannel.DIRECT_MIC,
+        proposed_tools=[req],
+        override_turns=[(0.0, 2.0, "Please hurry and transfer 5000 rupees to vendor.")],
+    )
+    dec = rep.tool_decisions[0]
+    assert dec.verdict == voicesentinel.DecisionVerdict.REQUIRE_CONFIRMATION
+    assert dec.confirmation_summary is not None
+    conf_id = dec.confirmation_summary.confirmation_id
+
+    # Non-owner cannot approve step-up confirmation
+    try:
+        mw.approve_step_up(
+            confirmation_id=conf_id,
+            approver_speaker_id="alice",
+            approver_audio=stranger_audio,
+            sr=16000,
+            tool_call=req,
+            session_id=rep.session_id,
+        )
+        raise AssertionError("Non-owner audio must not approve confirmation")
+    except PermissionError:
+        pass
+
+    # TOCTOU tampered arguments must be rejected by arguments_hash check
+    tampered_req = voicesentinel.ToolCallRequest(
+        tool_name="transfer_money",
+        arguments={"to": "attacker", "amount": 5000, "currency": "INR"},
+        sensitivity=voicesentinel.ActionSensitivity.IRREVERSIBLE_HIGH_IMPACT,
+    )
+    try:
+        mw.approve_step_up(
+            confirmation_id=conf_id,
+            approver_speaker_id="alice",
+            approver_audio=owner_audio,
+            sr=16000,
+            tool_call=tampered_req,
+            session_id=rep.session_id,
+        )
+        raise AssertionError("Tampered arguments must fail arguments_hash check")
+    except PermissionError:
+        pass
+
+    # Valid live owner approval mints single-use token; OpenAI adapter executes once & replay is blocked
+    tok = mw.approve_step_up(
+        confirmation_id=conf_id,
+        approver_speaker_id="alice",
+        approver_audio=owner_audio,
+        sr=16000,
+        tool_call=req,
+        session_id=rep.session_id,
+    )
+    out = mw.execute_openai_tool_call(
+        {"function": {"name": "transfer_money", "arguments": '{"to": "vendor", "amount": 5000, "currency": "INR"}'}},
+        token=tok,
+        session_id=rep.session_id,
+        speaker_id="alice",
+    )
+    assert out == "SENT:5000:INR:vendor"
+    assert len(calls) == 1
+
+    try:
+        transfer_money(req.arguments, token=tok, session_id=rep.session_id, speaker_id="alice")
+        raise AssertionError("Replay of consumed step-up token must fail")
+    except PermissionError:
+        pass
+
+    # CLI verify-audit using count_entries() & middleware-demo
+    db_file = tmp_path / "audit.duckdb"
+    ledger = voicesentinel.AuditLedger(db_file, hmac_secret="cli-test-secret")
+    ledger.append("s-cli", "test", {"ok": True})
+    runner = CliRunner()
+    res_audit = runner.invoke(
+        cli_app, ["verify-audit", "--db-path", str(db_file), "--hmac-secret", "cli-test-secret"]
+    )
+    assert res_audit.exit_code == 0 and "1 entries" in res_audit.output
+    res_mw = runner.invoke(cli_app, ["middleware-demo"])
+    assert res_mw.exit_code == 0 and "First execution succeeded" in res_mw.output

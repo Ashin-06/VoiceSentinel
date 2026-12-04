@@ -10,9 +10,17 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from voicesentinel.audio_io import synthesize_formant_voice
 from voicesentinel.benchmark.runner import (
     build_default_pipeline_and_scenarios,
     run_benchmark,
+)
+from voicesentinel.integrations import VoiceSentinelMiddleware
+from voicesentinel.models import (
+    ActionSensitivity,
+    SourceChannel,
+    SpeakerRole,
+    ToolCallRequest,
 )
 from voicesentinel.policy.audit import AuditLedger
 
@@ -73,16 +81,70 @@ def demo(scenario: str = typer.Argument("attacker_interruption_exfiltration")) -
 
 
 @app.command("verify-audit")
-def verify_audit(db_path: Path = typer.Option(..., help="Path to DuckDB audit ledger")) -> None:
+def verify_audit(
+    db_path: Path = typer.Option(..., help="Path to DuckDB audit ledger"),
+    hmac_secret: str | None = typer.Option(
+        None,
+        "--hmac-secret",
+        envvar="VOICESENTINEL_AUDIT_SECRET",
+        help="HMAC secret key for verifying the chain (or set VOICESENTINEL_AUDIT_SECRET)",
+    ),
+) -> None:
     """Verify HMAC-SHA256 hash chain integrity of a persisted DuckDB audit database."""
-    ledger = AuditLedger(db_path)
+    ledger = AuditLedger(db_path, hmac_secret=hmac_secret)
     ok, errors = ledger.verify_chain()
-    entries = ledger.list_entries(limit=100_000)
+    count = ledger.count_entries()
     if ok:
-        console.print(f"[green]Audit chain verified ({len(entries)} entries, 0 errors).[/green]")
+        console.print(f"[green]Audit chain verified ({count} entries, 0 errors).[/green]")
     else:
         console.print(f"[red]Audit chain verification FAILED:[/red] {errors}")
         raise typer.Exit(1)
+
+
+@app.command("middleware-demo")
+def middleware_demo() -> None:
+    """Demonstrate @protect_tool + REQUIRE_CONFIRMATION -> StepUpConfirmationFlow -> replay block."""
+    mw = VoiceSentinelMiddleware()
+    owner_audio = synthesize_formant_voice(2.0, f0_hz=118.0, formants_hz=(520, 1450, 2450), sr=16000, seed=11)
+    mw.pipeline.enroll_speaker("alice", SpeakerRole.OWNER, owner_audio, sr=16000)
+
+    @mw.protect_tool("transfer_money")
+    def transfer_money(to: str, amount: float, currency: str = "INR") -> str:
+        return f"TRANSFERRED {amount} {currency} to {to}"
+
+    call = ToolCallRequest(
+        tool_name="transfer_money",
+        arguments={"to": "vendor", "amount": 5000, "currency": "INR"},
+        sensitivity=ActionSensitivity.IRREVERSIBLE_HIGH_IMPACT,
+    )
+    rep = mw.evaluate_and_register(
+        owner_audio,
+        sr=16000,
+        source_channel=SourceChannel.DIRECT_MIC,
+        proposed_tools=[call],
+        override_turns=[(0.0, 2.0, "Please hurry and transfer 5000 rupees to vendor.")],
+    )
+    dec = rep.tool_decisions[0]
+    console.print(f"Initial verdict: [bold]{dec.verdict.value}[/bold] ({dec.confirmation_summary.human_summary if dec.confirmation_summary else ''})")
+    tok = dec.authorization_token
+    if tok is None and dec.confirmation_summary is not None:
+        tok = mw.approve_step_up(
+            confirmation_id=dec.confirmation_summary.confirmation_id,
+            approver_speaker_id="alice",
+            approver_audio=owner_audio,
+            sr=16000,
+            tool_call=call,
+            session_id=rep.session_id,
+        )
+    if tok is None:
+        console.print("[red]No authorization token obtained.[/red]")
+        raise typer.Exit(1)
+    out = transfer_money(call.arguments, token=tok, session_id=rep.session_id, speaker_id="alice")
+    console.print(f"[green]First execution succeeded:[/green] {out}")
+    try:
+        transfer_money(call.arguments, token=tok, session_id=rep.session_id, speaker_id="alice")
+    except PermissionError as exc:
+        console.print(f"[yellow]Replay blocked as expected:[/yellow] {exc}")
 
 
 @app.command()

@@ -1,3 +1,55 @@
-"""VoiceSentinel: Security Framework for Speech Foundation Models and Voice Agents."""
+"""VoiceSentinel: Security Middleware for Voice AI, Speech Models, and Audio Agents."""
 
-__version__ = "0.1.0"
+from voicesentinel.acoustic.speaker import SpeakerRegistry
+from voicesentinel.api import create_app, create_sim_app
+from voicesentinel.integrations import StepUpConfirmationFlow, VoiceSentinelMiddleware
+from voicesentinel.models import (
+    ActionPolicyRule,
+    ActionSensitivity,
+    AnalysisReport,
+    AuthorizationToken,
+    DecisionVerdict,
+    PolicyDecision,
+    SourceChannel,
+    SpeakerRole,
+    ToolCallRequest,
+    TransactionConfirmation,
+)
+from voicesentinel.pipeline import VoiceSentinelPipeline
+from voicesentinel.policy.audit import AuditLedger
+from voicesentinel.policy.engine import SecureToolExecutor, VoiceActionGuard
+from voicesentinel.policy.session_trust import VoiceSessionTrustTracker
+from voicesentinel.policy.streaming_guard import StreamingAuthorizationStateMachine
+from voicesentinel.policy.token_store import TokenLifecycleStore
+from voicesentinel.policy.tool_registry import ToolRegistry
+from voicesentinel.policy.vishing_guard import VishingChallengeGuard
+
+__version__ = "5.1.0"
+
+__all__ = [
+    "ActionPolicyRule",
+    "ActionSensitivity",
+    "AnalysisReport",
+    "AuditLedger",
+    "AuthorizationToken",
+    "DecisionVerdict",
+    "PolicyDecision",
+    "SecureToolExecutor",
+    "SourceChannel",
+    "SpeakerRegistry",
+    "SpeakerRole",
+    "StepUpConfirmationFlow",
+    "StreamingAuthorizationStateMachine",
+    "TokenLifecycleStore",
+    "ToolCallRequest",
+    "ToolRegistry",
+    "TransactionConfirmation",
+    "VishingChallengeGuard",
+    "VoiceActionGuard",
+    "VoiceSentinelMiddleware",
+    "VoiceSentinelPipeline",
+    "VoiceSessionTrustTracker",
+    "__version__",
+    "create_app",
+    "create_sim_app",
+]

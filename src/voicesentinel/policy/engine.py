@@ -194,6 +194,39 @@ class VoiceActionGuard:
         """Persistently revoke an authorization token across workers before execution."""
         return self.token_store.revoke(token_id, reason=reason)
 
+    def issue_confirmed_token(
+        self,
+        *,
+        session_id: str,
+        speaker_id: str,
+        tool_call: ToolCallRequest,
+        confirmation: TransactionConfirmation,
+        ttl_s: float | None = None,
+    ) -> AuthorizationToken:
+        """Mint a single-use AuthorizationToken bound to an approved TransactionConfirmation."""
+        canon_action, _, _ = self.tool_registry.resolve(tool_call.tool_name)
+        if canon_action != confirmation.canonical_action:
+            raise PermissionError(
+                f"Action mismatch between confirmation '{confirmation.canonical_action}' and tool '{canon_action}'."
+            )
+        arg_hash = hashlib.sha256(
+            json.dumps(tool_call.arguments, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        if not hmac.compare_digest(arg_hash, confirmation.arguments_hash):
+            raise PermissionError("Confirmation arguments_hash mismatch (argument tampering detected).")
+        arg_violations = self.tool_registry.validate_arguments(canon_action, tool_call.arguments)
+        if arg_violations:
+            raise PermissionError(f"Blocked invalid tool arguments: {'; '.join(arg_violations)}")
+        policy_rule = self.policies.get(canon_action) or self.policies.get(tool_call.tool_name.lower())
+        resolved_ttl = ttl_s if ttl_s is not None else (policy_rule.authorization_ttl_seconds if policy_rule else 60.0)
+        return self._issue_token(
+            session_id=session_id,
+            speaker_id=speaker_id,
+            canonical_action=canon_action,
+            tool_call=tool_call,
+            ttl_s=resolved_ttl,
+        )
+
     def verify_token_detailed(
         self,
         token: AuthorizationToken,
