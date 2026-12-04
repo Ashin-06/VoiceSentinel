@@ -83,6 +83,20 @@ class TokenLifecycleStore:
                 )
                 """
             )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS execution_outcomes (
+                    envelope_id VARCHAR PRIMARY KEY,
+                    token_id VARCHAR NOT NULL,
+                    confirmation_id VARCHAR,
+                    canonical_action VARCHAR NOT NULL,
+                    arguments_hash VARCHAR NOT NULL,
+                    status VARCHAR NOT NULL,
+                    output_sha256 VARCHAR,
+                    executed_at DOUBLE NOT NULL
+                )
+                """
+            )
 
     def _prune_unlocked(self, con: duckdb.DuckDBPyConnection, now: float, max_tracked: int) -> None:
         """Prune ONLY expired rows (VS-37: never delete unexpired valid/consumed/revoked tokens)."""
@@ -335,6 +349,46 @@ class TokenLifecycleStore:
                     [now, reason, session_id],
                 )
             return cnt
+
+    def record_execution_outcome(
+        self,
+        *,
+        envelope_id: str,
+        token_id: str,
+        confirmation_id: str | None,
+        canonical_action: str,
+        arguments_hash: str,
+        status: str,
+        output_sha256: str | None = None,
+    ) -> None:
+        now = time.time()
+        with self._lock, self._conn() as con:
+            con.execute(
+                """
+                INSERT OR REPLACE INTO execution_outcomes
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [envelope_id, token_id, confirmation_id, canonical_action, arguments_hash, status, output_sha256, now],
+            )
+
+    def get_execution_outcome(self, envelope_id: str) -> dict[str, Any] | None:
+        with self._lock, self._conn() as con:
+            row = con.execute(
+                "SELECT envelope_id, token_id, confirmation_id, canonical_action, arguments_hash, status, output_sha256, executed_at FROM execution_outcomes WHERE envelope_id = ?",
+                [envelope_id],
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "envelope_id": str(row[0]),
+            "token_id": str(row[1]),
+            "confirmation_id": str(row[2]) if row[2] is not None else None,
+            "canonical_action": str(row[3]),
+            "arguments_hash": str(row[4]),
+            "status": str(row[5]),
+            "output_sha256": str(row[6]) if row[6] is not None else None,
+            "executed_at": float(row[7]),
+        }
 
     def count_active(self) -> int:
         now = time.time()

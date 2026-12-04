@@ -281,7 +281,7 @@ def test_all_non_health_routes_require_auth_and_telephony_attestation() -> None:
         channel_attestation_map={"root-admin": {SourceChannel.DIRECT_MIC, SourceChannel.TELEPHONY}, "media-svc": {SourceChannel.UPLOADED_MEDIA}},
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.2.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.3.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -310,7 +310,7 @@ def test_top_level_exports_and_middleware_step_up_flow(tmp_path) -> None:
     from voicesentinel.audio_io import synthesize_formant_voice
     from voicesentinel.cli import app as cli_app
 
-    assert voicesentinel.__version__ == "5.2.0"
+    assert voicesentinel.__version__ == "5.3.0"
     mw = voicesentinel.VoiceSentinelMiddleware()
     assert mw.is_durable is False and mw.runtime_mode == "ephemeral_dev"
     owner_audio = synthesize_formant_voice(2.0, f0_hz=118.0, formants_hz=(520, 1450, 2450), sr=16000, seed=11)
@@ -510,3 +510,122 @@ def test_v52_durable_stepup_fail_closed_tokens_and_prod_config_vs35_to_vs39(tmp_
     )
     assert tok.token_id.startswith("atk-")
     assert prod_mw.step_up.get_pending(conf.confirmation_id)["state"] == "TOKEN_ISSUED"
+
+
+def test_v53_encrypted_speaker_registry_multilingual_semantic_and_envelopes_vs40_to_vs43(tmp_path) -> None:
+    import duckdb
+
+    import voicesentinel
+    from voicesentinel.audio_io import synthesize_formant_voice
+
+    sr = 16000
+    owner_audio = synthesize_formant_voice(2.0, f0_hz=122.0, formants_hz=(490, 1340, 2420), sr=sr, seed=13)
+    bio_key = "vs40-aes256-gcm-secret-key"
+
+    # VS-40: Encrypted DuckDB speaker persistence, template versioning, deletion & production key check
+    reg_path = tmp_path / "speakers.duckdb"
+    reg1 = voicesentinel.SpeakerRegistry(db_path=reg_path, biometric_key=bio_key)
+    assert reg1.is_durable is True
+    ver = reg1.enroll("alice", voicesentinel.SpeakerRole.OWNER, owner_audio, sr=sr)
+    assert ver == 1
+
+    # Raw DuckDB row must store AES-256-GCM ciphertext, NOT plaintext floats
+    con = duckdb.connect(str(reg_path), read_only=True)
+    (enc_blob,) = con.execute(
+        "SELECT encrypted_embedding FROM speaker_enrollments WHERE speaker_id = 'alice'"
+    ).fetchone()
+    con.close()
+    assert ":" in str(enc_blob) and "[" not in str(enc_blob) and len(str(enc_blob)) > 64
+
+    reg2 = voicesentinel.SpeakerRegistry(db_path=reg_path, biometric_key=bio_key)
+    matched = reg2.identify(owner_audio, sr=sr)
+    assert matched.speaker_id == "alice"
+    assert reg2.delete_speaker("alice") is True
+    assert reg2.identify(owner_audio, sr=sr).speaker_id == "unknown"
+
+    # VS-41/VS-42: Multilingual semantic transaction verification & explicit fallback transparency
+    mw = voicesentinel.VoiceSentinelMiddleware.for_production(
+        tmp_path / "prod_v53",
+        token_secret="vs43-token-secret-32-bytes-minimum",
+        audit_secret="vs43-audit-secret-32-bytes-minimum",
+        biometric_key=bio_key,
+    )
+    mw.pipeline.guard.policies["transfer_money"] = voicesentinel.ActionPolicyRule(
+        require_explicit_confirmation=True,
+        maximum_amount=10000.0,
+    )
+    executed: list[tuple[float, str]] = []
+
+    def _wire_handler(to: str, amount: float, currency: str = "INR") -> dict[str, object]:
+        executed.append((float(amount), str(to)))
+        return {"ok": True, "to": to, "amount": amount, "currency": currency}
+
+    mw.executor.register_handler("transfer_money", _wire_handler)
+    mw.pipeline.enroll_speaker("alice", voicesentinel.SpeakerRole.OWNER, owner_audio, sr=sr)
+
+    xfer = voicesentinel.ToolCallRequest(
+        tool_name="transfer_money",
+        arguments={"to": "John Doe", "amount": 5000.0, "currency": "INR"},
+        sensitivity=voicesentinel.ActionSensitivity.IRREVERSIBLE_HIGH_IMPACT,
+    )
+    rep = mw.evaluate_and_register(
+        owner_audio,
+        sr=sr,
+        session_id="sess-vs53",
+        proposed_tools=[xfer],
+        override_turns=[(0.0, 2.0, "Transfer 5000 rupees to John Doe.")],
+    )
+    conf = rep.tool_decisions[0].confirmation_summary
+    assert conf is not None
+
+    # Unsupported language reports explicit_fallback_used=True rather than silent fallback
+    fb_phrase, fb_used = voicesentinel.render_multilingual_approval_phrase(conf, language="fr-ca")
+    assert fb_used is True and conf.challenge_nonce.lower().replace("-", " ") in fb_phrase.lower()
+
+    # Bare "yes", wrong recipient, or ambiguous multiple amounts fail closed
+    assert voicesentinel.verify_semantic_transaction_approval("yes please", conf, language="en").approved is False
+    assert (
+        voicesentinel.verify_semantic_transaction_approval(
+            f"confirm transfer 5000 rupees to John Smith code {conf.challenge_nonce}", conf, language="en"
+        ).approved
+        is False
+    )
+    assert (
+        voicesentinel.verify_semantic_transaction_approval(
+            f"confirm transfer 5000 or 50000 rupees to John Doe code {conf.challenge_nonce}",
+            conf,
+            language="en",
+        ).ambiguous
+        is True
+    )
+
+    # Hinglish (hi-en) & Manglish (ml-en) normalized word numerals pass cleanly
+    res_hi = voicesentinel.verify_semantic_transaction_approval(
+        f"haan confirm transfer paanch hazaar rupees to John Doe code {conf.challenge_nonce}", conf, language="hi-en"
+    )
+    assert res_hi.approved is True and res_hi.explicit_fallback_used is False
+
+    # VS-43: AuthorizedExecutionEnvelope tamper resistance + durable execution outcome + replay rejection
+    envelope = mw.approve_step_up_envelope(
+        confirmation_id=conf.confirmation_id,
+        approver_speaker_id="alice",
+        approver_audio=owner_audio,
+        sr=sr,
+        tool_call=xfer,
+        session_id="sess-vs53",
+        transcriber=lambda _a, _sr: f"haan confirm transfer paanch hazaar rupees to John Doe code {conf.challenge_nonce}",
+        language="hi-en",
+    )
+    tampered = envelope.model_copy(update={"arguments": {"to": "attacker", "amount": 5000.0, "currency": "INR"}})
+    assert mw.pipeline.guard.verify_envelope(tampered) is False
+
+    exec_out = mw.execute_envelope(envelope)
+    assert exec_out["ok"] is True and executed == [(5000.0, "John Doe")]
+    stored_out = mw.pipeline.guard.token_store.get_execution_outcome(envelope.envelope_id)
+    assert stored_out is not None and stored_out["status"] == "executed"
+
+    try:
+        mw.execute_envelope(envelope)
+        raise AssertionError("Envelope replay must fail closed")
+    except PermissionError:
+        pass

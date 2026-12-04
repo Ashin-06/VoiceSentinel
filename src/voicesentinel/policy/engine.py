@@ -18,6 +18,7 @@ from voicesentinel.models import (
     ActionPolicyRule,
     ActionSensitivity,
     AuthorizationToken,
+    AuthorizedExecutionEnvelope,
     DecisionVerdict,
     DelegatedVoiceContext,
     ExtractedIntent,
@@ -272,6 +273,57 @@ class VoiceActionGuard:
             tool_call=tool_call,
             ttl_s=resolved_ttl,
         )
+
+    def seal_execution_envelope(
+        self,
+        token: AuthorizationToken,
+        tool_call: ToolCallRequest,
+        *,
+        confirmation_id: str | None = None,
+    ) -> AuthorizedExecutionEnvelope:
+        """Bind token, confirmation, canonical action & exact arguments into one immutable envelope (VS-43)."""
+        canon_action, _, _ = self.tool_registry.resolve(tool_call.tool_name)
+        arg_hash = hashlib.sha256(
+            json.dumps(tool_call.arguments, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        if token.tool_name != canon_action or not hmac.compare_digest(arg_hash, token.arguments_hash):
+            raise PermissionError("Cannot seal envelope: token does not match tool call action or arguments_hash.")
+        env_id = f"env-{uuid.uuid4().hex[:10]}"
+        msg = (
+            f"{env_id}|{confirmation_id or ''}|{token.token_id}|{token.session_id}|"
+            f"{token.speaker_id}|{canon_action}|{arg_hash}|{token.expires_at}"
+        ).encode()
+        sig = hmac.new(self._token_secret, msg, hashlib.sha256).hexdigest()
+        return AuthorizedExecutionEnvelope(
+            envelope_id=env_id,
+            confirmation_id=confirmation_id,
+            token_id=token.token_id,
+            session_id=token.session_id,
+            speaker_id=token.speaker_id,
+            canonical_action=canon_action,
+            arguments=dict(tool_call.arguments),
+            arguments_hash=arg_hash,
+            expires_at=token.expires_at,
+            token=token,
+            envelope_signature=sig,
+        )
+
+    def verify_envelope(self, envelope: AuthorizedExecutionEnvelope) -> bool:
+        """Verify HMAC signature & internal consistency of an AuthorizedExecutionEnvelope."""
+        arg_hash = hashlib.sha256(
+            json.dumps(envelope.arguments, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        if not hmac.compare_digest(arg_hash, envelope.arguments_hash):
+            return False
+        if envelope.token.token_id != envelope.token_id or envelope.token.tool_name != envelope.canonical_action:
+            return False
+        msg = (
+            f"{envelope.envelope_id}|{envelope.confirmation_id or ''}|{envelope.token_id}|"
+            f"{envelope.session_id}|{envelope.speaker_id}|{envelope.canonical_action}|"
+            f"{envelope.arguments_hash}|{envelope.expires_at}"
+        ).encode()
+        expected = hmac.new(self._token_secret, msg, hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, envelope.envelope_signature)
 
     def verify_token_detailed(
         self,
@@ -762,3 +814,26 @@ class SecureToolExecutor:
         if handler is None:
             raise KeyError(f"No handler registered for canonical action '{res.canonical_action}'")
         return handler(**tool_call.arguments)
+
+    def execute_envelope(self, envelope: AuthorizedExecutionEnvelope) -> Any:
+        """Consume an immutable AuthorizedExecutionEnvelope, execute exact registered handler & log outcome (VS-43)."""
+        if not self.guard.verify_envelope(envelope):
+            raise PermissionError("Invalid or tampered AuthorizedExecutionEnvelope signature.")
+        req = ToolCallRequest(tool_name=envelope.canonical_action, arguments=dict(envelope.arguments))
+        out = self.execute(
+            req,
+            envelope.token,
+            session_id=envelope.session_id,
+            speaker_id=envelope.speaker_id,
+        )
+        out_sha = f"sha256:{hashlib.sha256(json.dumps(out, sort_keys=True, default=str).encode('utf-8')).hexdigest()}"
+        self.guard.token_store.record_execution_outcome(
+            envelope_id=envelope.envelope_id,
+            token_id=envelope.token_id,
+            confirmation_id=envelope.confirmation_id,
+            canonical_action=envelope.canonical_action,
+            arguments_hash=envelope.arguments_hash,
+            status="executed",
+            output_sha256=out_sha,
+        )
+        return out

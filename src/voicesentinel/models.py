@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class SpeakerRole(str, Enum):
@@ -158,6 +158,24 @@ class AuthorizationToken(BaseModel):
     issued_at: float
     expires_at: float
     signature: str
+
+
+class AuthorizedExecutionEnvelope(BaseModel):
+    """Immutable signed envelope cryptographically binding approval, token & exact executed payload (VS-43)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    envelope_id: str
+    confirmation_id: str | None = None
+    token_id: str
+    session_id: str
+    speaker_id: str
+    canonical_action: str
+    arguments: dict[str, Any]
+    arguments_hash: str
+    expires_at: float
+    token: AuthorizationToken
+    envelope_signature: str
 
 
 class TokenVerificationResult(BaseModel):

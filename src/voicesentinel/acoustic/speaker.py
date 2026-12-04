@@ -1,11 +1,22 @@
-"""Acoustic speaker embedding extraction, enrollment registry, and diarization."""
+"""Acoustic speaker embedding extraction, AES-256-GCM persistent DuckDB gallery & diarization (VS-40)."""
 
 from __future__ import annotations
 
+import hashlib
 import itertools
+import json
+import os
+import secrets
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
 
+import duckdb
 import librosa
 import numpy as np
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from voicesentinel.acoustic.vad import segment_speech
 from voicesentinel.models import SpeakerAttribution, SpeakerRole
@@ -83,10 +94,98 @@ def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
 
 
 class SpeakerRegistry:
-    """Enrolled speaker gallery with cosine-similarity scoring & confidence margin."""
+    """Versioned, AES-256-GCM encrypted, DuckDB-backed speaker enrollment registry (VS-40)."""
 
-    def __init__(self) -> None:
-        self._profiles: dict[str, tuple[SpeakerRole, list[np.ndarray]]] = {}
+    def __init__(
+        self,
+        db_path: str | Path = ":memory:",
+        biometric_key: str | None = None,
+    ) -> None:
+        self.db_path = str(db_path)
+        self._is_memory = self.db_path == ":memory:"
+        self._lock = threading.Lock()
+        env_key = os.environ.get("VOICESENTINEL_BIOMETRIC_KEY")
+        if biometric_key is not None:
+            resolved = biometric_key
+            self.key_source = "explicit"
+        elif env_key:
+            resolved = env_key
+            self.key_source = "env"
+        else:
+            resolved = secrets.token_hex(32)
+            self.key_source = "ephemeral_random"
+        self._aesgcm = AESGCM(hashlib.sha256(b"voicesentinel-speaker-v53:" + resolved.encode("utf-8")).digest())
+        if not self._is_memory:
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._mem_conn = duckdb.connect(":memory:") if self._is_memory else None
+        self._init_schema()
+
+    @property
+    def is_durable(self) -> bool:
+        return (not self._is_memory) and (self.key_source != "ephemeral_random")
+
+    @contextmanager
+    def _conn(self) -> Iterator[duckdb.DuckDBPyConnection]:
+        if self._mem_conn is not None:
+            yield self._mem_conn
+        else:
+            con = duckdb.connect(self.db_path)
+            try:
+                yield con
+            finally:
+                con.close()
+
+    def _init_schema(self) -> None:
+        with self._lock, self._conn() as con:
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS speaker_enrollments (
+                    speaker_id VARCHAR NOT NULL,
+                    version INTEGER NOT NULL,
+                    role VARCHAR NOT NULL,
+                    encrypted_embedding VARCHAR NOT NULL,
+                    embedding_sha256 VARCHAR NOT NULL,
+                    enrolled_at VARCHAR NOT NULL,
+                    deleted BOOLEAN NOT NULL DEFAULT FALSE,
+                    PRIMARY KEY (speaker_id, version)
+                )
+                """
+            )
+
+    def _encrypt_vec(self, speaker_id: str, version: int, emb: np.ndarray) -> tuple[str, str]:
+        vec = [round(float(x), 7) for x in emb]
+        pt = json.dumps(vec, separators=(",", ":")).encode("utf-8")
+        sha = f"sha256:{hashlib.sha256(pt).hexdigest()}"
+        nonce = os.urandom(12)
+        aad = f"{speaker_id}:v{version}".encode()
+        ct = self._aesgcm.encrypt(nonce, pt, aad)
+        return f"{nonce.hex()}:{ct.hex()}", sha
+
+    def _decrypt_vec(self, speaker_id: str, version: int, blob: str) -> np.ndarray:
+        nonce_hex, ct_hex = blob.split(":", 1)
+        aad = f"{speaker_id}:v{version}".encode()
+        pt = self._aesgcm.decrypt(bytes.fromhex(nonce_hex), bytes.fromhex(ct_hex), aad)
+        return np.array(json.loads(pt.decode("utf-8")), dtype=np.float32)
+
+    def _load_active_profiles(self) -> dict[str, tuple[SpeakerRole, list[np.ndarray]]]:
+        with self._lock, self._conn() as con:
+            rows = con.execute(
+                """
+                SELECT speaker_id, version, role, encrypted_embedding
+                FROM speaker_enrollments
+                WHERE deleted = FALSE
+                ORDER BY speaker_id ASC, version ASC
+                """
+            ).fetchall()
+        profiles: dict[str, tuple[SpeakerRole, list[np.ndarray]]] = {}
+        for sid, ver, role_s, blob in rows:
+            vec = self._decrypt_vec(str(sid), int(ver), str(blob))
+            role = SpeakerRole(str(role_s))
+            if str(sid) not in profiles:
+                profiles[str(sid)] = (role, [vec])
+            else:
+                profiles[str(sid)] = (role, [*profiles[str(sid)][1], vec])
+        return profiles
 
     def enroll(
         self,
@@ -95,26 +194,60 @@ class SpeakerRegistry:
         audio: np.ndarray,
         sr: int = 16000,
         allow_role_change: bool = False,
-    ) -> None:
+    ) -> int:
         emb = extract_speaker_embedding(audio, sr)
-        if speaker_id not in self._profiles:
-            self._profiles[speaker_id] = (role, [emb])
-        else:
-            existing_role, embs = self._profiles[speaker_id]
-            if existing_role != role and not allow_role_change:
-                raise ValueError(
-                    f"Refusing silent role escalation/change for '{speaker_id}' ({existing_role.value} -> {role.value}); pass allow_role_change=True explicitly."
+        ts = datetime.now(UTC).isoformat()
+        with self._lock, self._conn() as con:
+            rows = con.execute(
+                """
+                SELECT version, role FROM speaker_enrollments
+                WHERE speaker_id = ? AND deleted = FALSE
+                ORDER BY version DESC
+                """,
+                [speaker_id],
+            ).fetchall()
+            if rows:
+                existing_role = SpeakerRole(str(rows[0][1]))
+                if existing_role != role and not allow_role_change:
+                    raise ValueError(
+                        f"Refusing silent role escalation/change for '{speaker_id}' ({existing_role.value} -> {role.value}); pass allow_role_change=True explicitly."
+                    )
+            max_row = con.execute(
+                "SELECT COALESCE(MAX(version), 0) FROM speaker_enrollments WHERE speaker_id = ?",
+                [speaker_id],
+            ).fetchone()
+            next_ver = int(max_row[0]) + 1 if max_row else 1
+            if allow_role_change and rows:
+                con.execute(
+                    "UPDATE speaker_enrollments SET role = ? WHERE speaker_id = ? AND deleted = FALSE",
+                    [role.value, speaker_id],
                 )
-            embs.append(emb)
-            self._profiles[speaker_id] = (role, embs)
+            blob, sha = self._encrypt_vec(speaker_id, next_ver, emb)
+            con.execute(
+                "INSERT INTO speaker_enrollments VALUES (?, ?, ?, ?, ?, ?, FALSE)",
+                [speaker_id, next_ver, role.value, blob, sha, ts],
+            )
+            return next_ver
+
+    def delete_speaker(self, speaker_id: str) -> bool:
+        """Delete encrypted speaker enrollment templates from DuckDB (right-to-erasure)."""
+        with self._lock, self._conn() as con:
+            row = con.execute(
+                "SELECT COUNT(*) FROM speaker_enrollments WHERE speaker_id = ? AND deleted = FALSE",
+                [speaker_id],
+            ).fetchone()
+            existed = bool(row and int(row[0]) > 0)
+            con.execute("DELETE FROM speaker_enrollments WHERE speaker_id = ?", [speaker_id])
+            return existed
 
     def enrolled_owner_ids(self) -> set[str]:
-        return {sid for sid, (role, _) in self._profiles.items() if role == SpeakerRole.OWNER}
+        return {sid for sid, (role, _) in self._load_active_profiles().items() if role == SpeakerRole.OWNER}
 
     def list_speakers(self) -> list[dict[str, str]]:
+        profiles = self._load_active_profiles()
         return [
             {"speaker_id": sid, "role": role.value, "utterances": str(len(embs))}
-            for sid, (role, embs) in self._profiles.items()
+            for sid, (role, embs) in profiles.items()
         ]
 
     def _centroid(self, embs: list[np.ndarray]) -> np.ndarray:
@@ -134,7 +267,8 @@ class SpeakerRegistry:
         if end_s is None:
             end_s = round(len(audio) / sr, 3)
 
-        if not self._profiles:
+        profiles = self._load_active_profiles()
+        if not profiles:
             return SpeakerAttribution(
                 start_s=start_s,
                 end_s=end_s,
@@ -148,7 +282,7 @@ class SpeakerRegistry:
 
         emb = extract_speaker_embedding(audio, sr)
         scored: list[tuple[float, str, SpeakerRole]] = []
-        for sid, (role, embs) in self._profiles.items():
+        for sid, (role, embs) in profiles.items():
             sim = cosine_similarity(emb, self._centroid(embs))
             scored.append((sim, sid, role))
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -185,6 +319,12 @@ class SpeakerRegistry:
             margin=round(margin, 4),
             low_confidence=low_conf,
         )
+
+    def close(self) -> None:
+        with self._lock:
+            if self._mem_conn is not None:
+                self._mem_conn.close()
+                self._mem_conn = None
 
 
 def diarize_and_attribute(

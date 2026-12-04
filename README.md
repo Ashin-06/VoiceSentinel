@@ -1,21 +1,21 @@
-# VoiceSentinel (v5.2)
+# VoiceSentinel (v5.3)
 
 [![CI](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-**Hardened Voice-Agent Authorization Firewall: Challenge-Bound Step-Up Approval, Durable DuckDB Lifecycle (`TokenLifecycleStore`), Fail-Closed Token Enforcement, `VoiceSentinelMiddleware.for_production()`, Strict `ToolRegistry` Schemas, and Session Trust Continuity.**
+**Hardened Voice-Agent Authorization Firewall: AES-256-GCM Encrypted Persistent `SpeakerRegistry`, Multilingual Semantic Approval (`en`/`hi-en`/`ml-en`/`ta-en`), Immutable `AuthorizedExecutionEnvelope`, Durable DuckDB `TokenLifecycleStore`, and `VoiceSentinelMiddleware.for_production()`.**
 
 > **Research Status Notice:** VoiceSentinel is an experimental research middleware and security architecture prototype — not a production-certified enterprise security appliance. Note: the PyPI name `voicesentinel` is occupied by an unrelated package; install from source or git. See [THREAT_MODEL.md](THREAT_MODEL.md) for STRIDE trust boundaries and residual risks.
 
 ---
 
-## v5.2 Hardening & Enforcement Upgrades
+## v5.3 Production Hardening & Enforcement Upgrades
 
-- **Transaction-Specific Spoken Step-Up Approval (`VS-35`/`VS-39`)**: `StepUpConfirmationFlow.approve_confirmation()` rejects unrelated live utterances, bare `"yes"`, and negated phrases. Approval requires explicit affirmative verbs + server-issued one-time `challenge_nonce` + exact action/amount/currency/recipient terms (`required_terms`) — or an HMAC-verified second-channel `out_of_band_receipt` (`issue_oob_receipt`).
+- **AES-256-GCM Persistent `SpeakerRegistry` (`VS-40`)**: `SpeakerRegistry(db_path=..., biometric_key=...)` encrypts voiceprint templates at rest with AES-256-GCM (`speaker_enrollments`), supports template versioning and explicit deletion (`delete_speaker`), and participates in `VoiceSentinelMiddleware.is_durable` (`for_production()`).
+- **Multilingual Semantic Transaction Approval (`VS-41`/`VS-42`)**: `verify_semantic_transaction_approval()` parses spoken word/Indic numerals (`five thousand`, `paanch hazaar`, `ambathayiram`), currencies, multi-word recipients (`"John Doe"`), negations, and ambiguity rather than naive substring matching, paired with `render_multilingual_approval_phrase()` (`en`, `hi-en`, `ml-en`, `ta-en`, explicit English fallback flag).
+- **Immutable `AuthorizedExecutionEnvelope` (`VS-43`)**: `approve_step_up_envelope()` + `execute_envelope()` seal approval, confirmation ID, single-use token, canonical action, and exact arguments into one HMAC-signed frozen envelope and persist execution outcomes in DuckDB `execution_outcomes`.
 - **Durable Confirmation & Fail-Closed Token Lifecycle (`VS-36`/`VS-37`)**: Pending confirmations persist in DuckDB `step_up_confirmations` with atomic transitions (`PENDING -> APPROVED -> TOKEN_ISSUED -> EXECUTED`, `EXPIRED`, `REVOKED`), linked directly to one-time token consumption. Unknown/unrecorded token IDs fail closed (`TOKEN_UNKNOWN_OR_UNRECORDED`), and unexpired tokens are never pruned.
-- **Explicit Durable SDK Configuration (`VS-38`)**: Use `VoiceSentinelMiddleware.for_production(db_dir, token_secret=..., audit_secret=...)` for persisted DuckDB state (`is_durable=True`). Passing `production_mode=True` with `:memory:` stores or ephemeral random secrets raises `RuntimeError`.
-- **Drop-In `VoiceSentinelMiddleware` & OpenAI/LangGraph Adapters**: Wrap Python functions with `@mw.protect_tool(...)` or OpenAI/Anthropic/LangGraph payloads with `mw.execute_openai_tool_call(...)`; session trust degradation automatically revokes pending confirmations.
 - **Durable Persistent `TokenLifecycleStore` (`VS-31`)**: Authorization-token issuance, one-time atomic consumption, and revocation are persisted in a thread-locked DuckDB `authorization_tokens` table so state survives restarts and spans workers safely.
 - **Trusted Media Playback & Response-Onset Attestation (`VS-32`/`VS-33`)**: `POST /api/vishing/playback-complete` and `POST /api/vishing/response-onset` require `"telephony_media"` gateway permission and bind timestamps to `media_stream_id`; missing onset timestamps fall back to explicitly flagged `latency_advisory_only=True` timing.
 - **Strict `ToolRegistry` Schemas & Duplicate Rejection (`VS-34`)**: `ToolRegistry.register` rejects duplicate canonical names or alias collisions (`ValueError`); `validate_arguments` validates nesting depth, required/allowed keys, finite positive amounts, currency allowlists (`INR`/`USD`/`EUR`), and safe relative file paths (`INVALID_TOOL_ARGUMENTS`).

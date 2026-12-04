@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,6 +16,7 @@ from voicesentinel.acoustic.speaker import SpeakerRegistry
 from voicesentinel.models import (
     AnalysisReport,
     AuthorizationToken,
+    AuthorizedExecutionEnvelope,
     DecisionVerdict,
     PolicyDecision,
     SourceChannel,
@@ -28,29 +28,15 @@ from voicesentinel.pipeline import VoiceSentinelPipeline
 from voicesentinel.policy.audit import AuditLedger
 from voicesentinel.policy.engine import SecureToolExecutor, VoiceActionGuard
 from voicesentinel.policy.memory_guard import ProvenanceMemoryGuard
-from voicesentinel.policy.token_store import TokenLifecycleStore
-
-_AFFIRMATIVE_VERBS = frozenset({"confirm", "confirmed", "approve", "approved", "authorize", "authorized"})
-_NEGATION_RE = re.compile(
-    r"\b(?:do\s+not|don't|dont|cancel|abort|reject|deny|stop|never|no|not)\b",
-    re.IGNORECASE,
+from voicesentinel.policy.semantic_approval import (
+    SpokenApprovalResult,
+    verify_semantic_transaction_approval,
 )
+from voicesentinel.policy.token_store import TokenLifecycleStore
 
 
 def _compute_args_hash(arguments: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(arguments, sort_keys=True, default=str).encode("utf-8")).hexdigest()
-
-
-def _normalize_spoken_tokens(transcript: str) -> set[str]:
-    collapsed = transcript.lower().replace(",", "")
-    raw_words = re.findall(r"[a-z0-9@._\-]+", collapsed)
-    tokens: set[str] = set()
-    for w in raw_words:
-        tokens.add(w)
-        stripped = re.sub(r"[^a-z0-9]+", "", w)
-        if stripped:
-            tokens.add(stripped)
-    return tokens
 
 
 def verify_spoken_transaction_approval(
@@ -58,26 +44,30 @@ def verify_spoken_transaction_approval(
     *,
     required_terms: list[str],
     challenge_nonce: str,
+    confirmation: TransactionConfirmation | None = None,
+    language: str = "en",
 ) -> tuple[bool, list[str]]:
-    """Verify explicit transaction-specific spoken confirmation & nonce (VS-35 / VS-39)."""
-    reasons: list[str] = []
-    if not transcript or not transcript.strip():
-        return False, ["EMPTY_APPROVAL_TRANSCRIPT"]
-    if _NEGATION_RE.search(transcript):
-        reasons.append("NEGATION_OR_CANCELLATION_DETECTED")
-    tokens = _normalize_spoken_tokens(transcript)
-    if not (tokens & _AFFIRMATIVE_VERBS):
-        reasons.append("MISSING_EXPLICIT_AFFIRMATIVE_VERB")
+    """Verify explicit transaction-specific approval using semantic slot verification (VS-41/42)."""
+    if confirmation is not None:
+        res: SpokenApprovalResult = verify_semantic_transaction_approval(
+            transcript, confirmation, language=language
+        )
+        return res.approved, res.reasons
 
-    nonce_norm = re.sub(r"[^a-z0-9]+", "", challenge_nonce.lower())
-    nonce_parts = [p for p in re.findall(r"[a-z0-9]+", challenge_nonce.lower()) if p]
-    if nonce_norm and nonce_norm not in tokens and not all(p in tokens for p in nonce_parts):
-        reasons.append("MISSING_CHALLENGE_NONCE")
-
-    missing_terms = [t for t in required_terms if t not in tokens]
-    if missing_terms:
-        reasons.append(f"MISSING_TRANSACTION_TERMS:{','.join(missing_terms)}")
-    return (len(reasons) == 0), reasons
+    synth_conf = TransactionConfirmation(
+        confirmation_id="cnf-inline",
+        canonical_action="unknown",
+        sensitivity=ToolCallRequest(tool_name="summarize").sensitivity,
+        human_summary="inline",
+        structured_fields={},
+        arguments_hash="",
+        challenge_nonce=challenge_nonce,
+        approval_phrase="",
+        required_terms=required_terms,
+        expires_at=0.0,
+    )
+    res = verify_semantic_transaction_approval(transcript, synth_conf, language=language)
+    return res.approved, res.reasons
 
 
 def issue_oob_receipt(
@@ -96,7 +86,7 @@ def issue_oob_receipt(
 
 
 class StepUpConfirmationFlow:
-    """Durable DuckDB state machine: PENDING -> APPROVED -> TOKEN_ISSUED -> EXECUTED (VS-35/36/39)."""
+    """Durable DuckDB state machine: PENDING -> APPROVED -> TOKEN_ISSUED -> EXECUTED (VS-35/36/39/41/43)."""
 
     def __init__(self, store: TokenLifecycleStore | None = None, db_path: str | Path = ":memory:") -> None:
         self.store = store or TokenLifecycleStore(db_path)
@@ -136,11 +126,12 @@ class StepUpConfirmationFlow:
         transcriber: Callable[[np.ndarray, int], str] | None = None,
         out_of_band_receipt: str | None = None,
         out_of_band_secret: str | None = None,
+        language: str = "en",
         min_confidence: float = 0.55,
         require_live: bool = True,
         required_role: SpeakerRole = SpeakerRole.OWNER,
     ) -> AuthorizationToken:
-        """Verify live identity + transaction-specific approval + arguments_hash and mint single-use token."""
+        """Verify live identity + semantic transaction-specific approval + arguments_hash and mint token."""
         row = self.store.get_confirmation(confirmation_id)
         if row is None:
             raise PermissionError(f"Unknown confirmation_id '{confirmation_id}'.")
@@ -178,7 +169,6 @@ class StepUpConfirmationFlow:
                     f"Step-up approval rejected: non-live audio ({liveness.status}, score={liveness.liveness_score:.2f})."
                 )
 
-        # VS-35 / VS-39: Require explicit transaction-specific spoken confirmation OR verified OOB receipt
         conf_obj = TransactionConfirmation(
             confirmation_id=str(row["confirmation_id"]),
             canonical_action=str(row["canonical_action"]),
@@ -205,14 +195,10 @@ class StepUpConfirmationFlow:
                 raise PermissionError("APPROVAL_OOB_RECEIPT_INVALID")
         elif transcriber is not None:
             spoken = transcriber(approver_audio, sr)
-            ok_phrase, phrase_reasons = verify_spoken_transaction_approval(
-                spoken,
-                required_terms=conf_obj.required_terms,
-                challenge_nonce=conf_obj.challenge_nonce,
-            )
-            if not ok_phrase:
+            sem_res = verify_semantic_transaction_approval(spoken, conf_obj, language=language)
+            if not sem_res.approved:
                 raise PermissionError(
-                    f"Transaction-specific spoken approval rejected ({'; '.join(phrase_reasons)})."
+                    f"Semantic transaction approval rejected ({'; '.join(sem_res.reasons)})."
                 )
         else:
             raise PermissionError(
@@ -243,9 +229,48 @@ class StepUpConfirmationFlow:
             raise PermissionError(f"Confirmation token issuance conflict ({iss_reason}).")
         return token
 
+    def approve_to_envelope(
+        self,
+        *,
+        confirmation_id: str,
+        approver_speaker_id: str,
+        approver_audio: np.ndarray,
+        sr: int,
+        tool_call: ToolCallRequest,
+        session_id: str,
+        speaker_registry: SpeakerRegistry,
+        action_guard: VoiceActionGuard,
+        transcriber: Callable[[np.ndarray, int], str] | None = None,
+        out_of_band_receipt: str | None = None,
+        out_of_band_secret: str | None = None,
+        language: str = "en",
+        min_confidence: float = 0.55,
+        require_live: bool = True,
+        required_role: SpeakerRole = SpeakerRole.OWNER,
+    ) -> AuthorizedExecutionEnvelope:
+        """Approve a confirmation and seal an immutable AuthorizedExecutionEnvelope (VS-43)."""
+        tok = self.approve_confirmation(
+            confirmation_id=confirmation_id,
+            approver_speaker_id=approver_speaker_id,
+            approver_audio=approver_audio,
+            sr=sr,
+            tool_call=tool_call,
+            session_id=session_id,
+            speaker_registry=speaker_registry,
+            action_guard=action_guard,
+            transcriber=transcriber,
+            out_of_band_receipt=out_of_band_receipt,
+            out_of_band_secret=out_of_band_secret,
+            language=language,
+            min_confidence=min_confidence,
+            require_live=require_live,
+            required_role=required_role,
+        )
+        return action_guard.seal_execution_envelope(tok, tool_call, confirmation_id=confirmation_id)
+
 
 class VoiceSentinelMiddleware:
-    """Drop-in middleware protecting Python callables & OpenAI/LangGraph tool calls."""
+    """Drop-in middleware protecting Python callables, OpenAI payloads & immutable execution envelopes."""
 
     def __init__(
         self,
@@ -262,14 +287,15 @@ class VoiceSentinelMiddleware:
         if self.production_mode and not self.is_durable:
             raise RuntimeError(
                 "VoiceSentinelMiddleware(production_mode=True) requires persistent DB paths (no :memory:) "
-                "and explicit/env token and audit secrets — use VoiceSentinelMiddleware.for_production(...)."
+                "for tokens, audit, memory & encrypted speaker templates — use VoiceSentinelMiddleware.for_production(...)."
             )
 
     @property
     def is_durable(self) -> bool:
-        """True only when tokens, confirmations, audit logs, memory & signing secrets are persistent."""
+        """True only when ALL security-critical state (tokens, speakers, audit, memory, keys) is durable (VS-40)."""
         return (
-            not self.pipeline.guard.token_store._is_memory
+            self.pipeline.registry.is_durable
+            and not self.pipeline.guard.token_store._is_memory
             and not self.pipeline.audit._is_memory
             and not self.pipeline.memory_guard._is_memory
             and self.pipeline.guard.secret_source != "ephemeral_random"
@@ -287,16 +313,19 @@ class VoiceSentinelMiddleware:
         *,
         token_secret: str,
         audit_secret: str,
+        biometric_key: str | None = None,
         handlers: dict[str, Callable[..., Any]] | None = None,
     ) -> VoiceSentinelMiddleware:
-        """Construct a durable, fail-closed production middleware storing all state in DuckDB."""
+        """Construct a durable, fail-closed production middleware persisting ALL stores in DuckDB (VS-38/40)."""
         root = Path(db_dir)
         root.mkdir(parents=True, exist_ok=True)
+        bio_secret = biometric_key or token_secret
+        registry = SpeakerRegistry(db_path=root / "speakers.duckdb", biometric_key=bio_secret)
         store = TokenLifecycleStore(root / "tokens_confirmations.duckdb")
         guard = VoiceActionGuard(token_secret=token_secret, token_store=store)
         audit = AuditLedger(root / "audit.duckdb", hmac_secret=audit_secret)
         mem = ProvenanceMemoryGuard(root / "memory.duckdb")
-        pipe = VoiceSentinelPipeline(guard=guard, audit_ledger=audit, memory_guard=mem)
+        pipe = VoiceSentinelPipeline(registry=registry, guard=guard, audit_ledger=audit, memory_guard=mem)
         return cls(pipeline=pipe, handlers=handlers, production_mode=True)
 
     def protect_tool(self, tool_name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -351,6 +380,10 @@ class VoiceSentinelMiddleware:
         req = ToolCallRequest(tool_name=name, arguments=parsed)
         return self.executor.execute(req, token, session_id=session_id, speaker_id=speaker_id)
 
+    def execute_envelope(self, envelope: AuthorizedExecutionEnvelope) -> Any:
+        """Execute an immutable AuthorizedExecutionEnvelope directly (VS-43)."""
+        return self.executor.execute_envelope(envelope)
+
     def evaluate_and_register(
         self,
         audio: np.ndarray,
@@ -404,11 +437,12 @@ class VoiceSentinelMiddleware:
         transcriber: Callable[[np.ndarray, int], str] | None = None,
         out_of_band_receipt: str | None = None,
         out_of_band_secret: str | None = None,
+        language: str = "en",
         min_confidence: float = 0.55,
         require_live: bool = True,
         required_role: SpeakerRole = SpeakerRole.OWNER,
     ) -> AuthorizationToken:
-        """Verify live identity + transaction-specific approval and mint a single-use AuthorizationToken."""
+        """Verify live identity + semantic transaction-specific approval and mint a single-use token."""
         resolved_transcriber = transcriber
         if resolved_transcriber is None and out_of_band_receipt is None:
             resolved_transcriber = lambda a, rate: " ".join(
@@ -426,6 +460,48 @@ class VoiceSentinelMiddleware:
             transcriber=resolved_transcriber,
             out_of_band_receipt=out_of_band_receipt,
             out_of_band_secret=out_of_band_secret,
+            language=language,
+            min_confidence=min_confidence,
+            require_live=require_live,
+            required_role=required_role,
+        )
+
+    def approve_step_up_envelope(
+        self,
+        *,
+        confirmation_id: str,
+        approver_speaker_id: str,
+        approver_audio: np.ndarray,
+        sr: int,
+        tool_call: ToolCallRequest,
+        session_id: str,
+        transcriber: Callable[[np.ndarray, int], str] | None = None,
+        out_of_band_receipt: str | None = None,
+        out_of_band_secret: str | None = None,
+        language: str = "en",
+        min_confidence: float = 0.55,
+        require_live: bool = True,
+        required_role: SpeakerRole = SpeakerRole.OWNER,
+    ) -> AuthorizedExecutionEnvelope:
+        """Approve a confirmation and seal an immutable AuthorizedExecutionEnvelope (VS-43)."""
+        resolved_transcriber = transcriber
+        if resolved_transcriber is None and out_of_band_receipt is None:
+            resolved_transcriber = lambda a, rate: " ".join(
+                seg.text for seg in self.pipeline.asr.transcribe(a, rate)
+            )
+        return self.step_up.approve_to_envelope(
+            confirmation_id=confirmation_id,
+            approver_speaker_id=approver_speaker_id,
+            approver_audio=approver_audio,
+            sr=sr,
+            tool_call=tool_call,
+            session_id=session_id,
+            speaker_registry=self.pipeline.registry,
+            action_guard=self.pipeline.guard,
+            transcriber=resolved_transcriber,
+            out_of_band_receipt=out_of_band_receipt,
+            out_of_band_secret=out_of_band_secret,
+            language=language,
             min_confidence=min_confidence,
             require_live=require_live,
             required_role=required_role,

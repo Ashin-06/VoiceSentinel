@@ -13,6 +13,7 @@ from voicesentinel.models import (
     ActionSensitivity,
     AnalysisReport,
     AuthorizationToken,
+    AuthorizedExecutionEnvelope,
     DecisionVerdict,
     PolicyDecision,
     SourceChannel,
@@ -23,13 +24,18 @@ from voicesentinel.models import (
 from voicesentinel.pipeline import VoiceSentinelPipeline
 from voicesentinel.policy.audit import AuditLedger
 from voicesentinel.policy.engine import SecureToolExecutor, VoiceActionGuard
+from voicesentinel.policy.semantic_approval import (
+    SpokenApprovalResult,
+    render_multilingual_approval_phrase,
+    verify_semantic_transaction_approval,
+)
 from voicesentinel.policy.session_trust import VoiceSessionTrustTracker
 from voicesentinel.policy.streaming_guard import StreamingAuthorizationStateMachine
 from voicesentinel.policy.token_store import TokenLifecycleStore
 from voicesentinel.policy.tool_registry import ToolRegistry
 from voicesentinel.policy.vishing_guard import VishingChallengeGuard
 
-__version__ = "5.2.0"
+__version__ = "5.3.0"
 
 __all__ = [
     "ActionPolicyRule",
@@ -37,12 +43,14 @@ __all__ = [
     "AnalysisReport",
     "AuditLedger",
     "AuthorizationToken",
+    "AuthorizedExecutionEnvelope",
     "DecisionVerdict",
     "PolicyDecision",
     "SecureToolExecutor",
     "SourceChannel",
     "SpeakerRegistry",
     "SpeakerRole",
+    "SpokenApprovalResult",
     "StepUpConfirmationFlow",
     "StreamingAuthorizationStateMachine",
     "TokenLifecycleStore",
@@ -58,5 +66,7 @@ __all__ = [
     "create_app",
     "create_sim_app",
     "issue_oob_receipt",
+    "render_multilingual_approval_phrase",
+    "verify_semantic_transaction_approval",
     "verify_spoken_transaction_approval",
 ]
