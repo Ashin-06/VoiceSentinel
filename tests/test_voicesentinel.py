@@ -281,7 +281,7 @@ def test_all_non_health_routes_require_auth_and_telephony_attestation() -> None:
         channel_attestation_map={"root-admin": {SourceChannel.DIRECT_MIC, SourceChannel.TELEPHONY}, "media-svc": {SourceChannel.UPLOADED_MEDIA}},
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.1.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.2.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -310,8 +310,9 @@ def test_top_level_exports_and_middleware_step_up_flow(tmp_path) -> None:
     from voicesentinel.audio_io import synthesize_formant_voice
     from voicesentinel.cli import app as cli_app
 
-    assert voicesentinel.__version__ == "5.1.0"
+    assert voicesentinel.__version__ == "5.2.0"
     mw = voicesentinel.VoiceSentinelMiddleware()
+    assert mw.is_durable is False and mw.runtime_mode == "ephemeral_dev"
     owner_audio = synthesize_formant_voice(2.0, f0_hz=118.0, formants_hz=(520, 1450, 2450), sr=16000, seed=11)
     stranger_audio = synthesize_formant_voice(2.0, f0_hz=235.0, formants_hz=(780, 2050, 3100), sr=16000, seed=44)
     mw.pipeline.enroll_speaker("alice", voicesentinel.SpeakerRole.OWNER, owner_audio, sr=16000)
@@ -340,8 +341,26 @@ def test_top_level_exports_and_middleware_step_up_flow(tmp_path) -> None:
     assert dec.verdict == voicesentinel.DecisionVerdict.REQUIRE_CONFIRMATION
     assert dec.confirmation_summary is not None
     conf_id = dec.confirmation_summary.confirmation_id
+    expected_phrase = dec.confirmation_summary.approval_phrase
+    assert dec.confirmation_summary.challenge_nonce and expected_phrase
 
-    # Non-owner cannot approve step-up confirmation
+    # VS-35/VS-39: Unrelated live owner speech, bare "yes", and negated phrase MUST be rejected!
+    for bad_spoken in ("The weather is nice today", "yes", f"Do not confirm {expected_phrase}"):
+        try:
+            mw.approve_step_up(
+                confirmation_id=conf_id,
+                approver_speaker_id="alice",
+                approver_audio=owner_audio,
+                sr=16000,
+                tool_call=req,
+                session_id=rep.session_id,
+                transcriber=lambda _a, _sr, txt=bad_spoken: txt,
+            )
+            raise AssertionError(f"Invalid approval transcript '{bad_spoken}' must be rejected")
+        except PermissionError:
+            pass
+
+    # Non-owner cannot approve step-up confirmation even with valid phrase
     try:
         mw.approve_step_up(
             confirmation_id=conf_id,
@@ -350,6 +369,7 @@ def test_top_level_exports_and_middleware_step_up_flow(tmp_path) -> None:
             sr=16000,
             tool_call=req,
             session_id=rep.session_id,
+            transcriber=lambda _a, _sr: expected_phrase,
         )
         raise AssertionError("Non-owner audio must not approve confirmation")
     except PermissionError:
@@ -369,12 +389,13 @@ def test_top_level_exports_and_middleware_step_up_flow(tmp_path) -> None:
             sr=16000,
             tool_call=tampered_req,
             session_id=rep.session_id,
+            transcriber=lambda _a, _sr: expected_phrase,
         )
         raise AssertionError("Tampered arguments must fail arguments_hash check")
     except PermissionError:
         pass
 
-    # Valid live owner approval mints single-use token; OpenAI adapter executes once & replay is blocked
+    # Valid live owner spoken transaction approval mints single-use token & transitions state -> EXECUTED
     tok = mw.approve_step_up(
         confirmation_id=conf_id,
         approver_speaker_id="alice",
@@ -382,15 +403,17 @@ def test_top_level_exports_and_middleware_step_up_flow(tmp_path) -> None:
         sr=16000,
         tool_call=req,
         session_id=rep.session_id,
+        transcriber=lambda _a, _sr: expected_phrase,
     )
+    assert mw.step_up.get_pending(conf_id)["state"] == "TOKEN_ISSUED"
     out = mw.execute_openai_tool_call(
         {"function": {"name": "transfer_money", "arguments": '{"to": "vendor", "amount": 5000, "currency": "INR"}'}},
         token=tok,
         session_id=rep.session_id,
         speaker_id="alice",
     )
-    assert out == "SENT:5000:INR:vendor"
-    assert len(calls) == 1
+    assert out == "SENT:5000:INR:vendor" and len(calls) == 1
+    assert mw.step_up.get_pending(conf_id)["state"] == "EXECUTED"
 
     try:
         transfer_money(req.arguments, token=tok, session_id=rep.session_id, speaker_id="alice")
@@ -409,3 +432,81 @@ def test_top_level_exports_and_middleware_step_up_flow(tmp_path) -> None:
     assert res_audit.exit_code == 0 and "1 entries" in res_audit.output
     res_mw = runner.invoke(cli_app, ["middleware-demo"])
     assert res_mw.exit_code == 0 and "First execution succeeded" in res_mw.output
+
+
+def test_v52_durable_stepup_fail_closed_tokens_and_prod_config_vs35_to_vs39(tmp_path) -> None:
+    import voicesentinel
+    from voicesentinel.audio_io import synthesize_formant_voice
+
+    # VS-38: production_mode=True rejects ephemeral/:memory: setup; for_production succeeds durably
+    try:
+        voicesentinel.VoiceSentinelMiddleware(production_mode=True)
+        raise AssertionError("Expected RuntimeError for ephemeral middleware in production_mode=True")
+    except RuntimeError:
+        pass
+
+    prod_mw = voicesentinel.VoiceSentinelMiddleware.for_production(
+        tmp_path / "prod_db",
+        token_secret="prod-token-secret",
+        audit_secret="prod-audit-secret",
+    )
+    assert prod_mw.is_durable is True and prod_mw.runtime_mode == "durable_production"
+
+    # VS-37: Unknown/unrecorded tokens FAIL CLOSED; flooding max_tracked NEVER prunes unexpired tokens
+    store = prod_mw.pipeline.guard.token_store
+    ok_unknown, reason_unknown = store.atomic_check_and_consume("atk-forged-never-issued")
+    assert ok_unknown is False and reason_unknown == "TOKEN_UNKNOWN_OR_UNRECORDED"
+
+    req = voicesentinel.ToolCallRequest(tool_name="delete_file", arguments={"path": "notes.txt"})
+    first_tok = prod_mw.pipeline.guard._issue_token("s1", "alice", "delete_file", req, ttl_s=120.0)
+    prod_mw.pipeline.guard.max_tracked_tokens = 2
+    for i in range(5):
+        prod_mw.pipeline.guard._issue_token(f"s-flood-{i}", "alice", "delete_file", req, ttl_s=120.0)
+    # Revoke or consume first_tok — must still be tracked and NEVER evicted before expiry!
+    assert store.revoke(first_tok.token_id, reason="kept_until_expiry") is True
+    ok_rev, rsn_rev = store.atomic_check_and_consume(first_tok.token_id)
+    assert ok_rev is False and "TOKEN_REVOKED" in rsn_rev
+
+    # VS-36 + OOB receipt: StepUpConfirmationFlow survives across separate DuckDB workers
+    prod_mw.pipeline.guard.policies["transfer_money"] = voicesentinel.ActionPolicyRule(
+        require_explicit_confirmation=True
+    )
+    owner_audio = synthesize_formant_voice(2.0, f0_hz=120.0, formants_hz=(480, 1320, 2400), sr=16000, seed=7)
+    prod_mw.pipeline.enroll_speaker("alice", voicesentinel.SpeakerRole.OWNER, owner_audio, sr=16000)
+    xfer = voicesentinel.ToolCallRequest(
+        tool_name="transfer_money",
+        arguments={"to": "vendor", "amount": 2500, "currency": "INR"},
+        sensitivity=voicesentinel.ActionSensitivity.IRREVERSIBLE_HIGH_IMPACT,
+    )
+    rep = prod_mw.evaluate_and_register(
+        owner_audio,
+        sr=16000,
+        session_id="sess-durable",
+        proposed_tools=[xfer],
+        override_turns=[(0.0, 2.0, "Transfer 2500 rupees to vendor.")],
+    )
+    assert rep.tool_decisions[0].verdict == voicesentinel.DecisionVerdict.REQUIRE_CONFIRMATION
+    conf = rep.tool_decisions[0].confirmation_summary
+    assert conf is not None
+
+    # Second worker opens same DuckDB file & approves via cryptographic out_of_band_receipt
+    worker2_store = voicesentinel.TokenLifecycleStore(tmp_path / "prod_db" / "tokens_confirmations.duckdb")
+    worker2_guard = voicesentinel.VoiceActionGuard(token_secret="prod-token-secret", token_store=worker2_store)
+    worker2_flow = voicesentinel.StepUpConfirmationFlow(store=worker2_store)
+    receipt = voicesentinel.issue_oob_receipt(
+        conf, session_id="sess-durable", speaker_id="alice", oob_secret="oob-2fa-secret"
+    )
+    tok = worker2_flow.approve_confirmation(
+        confirmation_id=conf.confirmation_id,
+        approver_speaker_id="alice",
+        approver_audio=owner_audio,
+        sr=16000,
+        tool_call=xfer,
+        session_id="sess-durable",
+        speaker_registry=prod_mw.pipeline.registry,
+        action_guard=worker2_guard,
+        out_of_band_receipt=receipt,
+        out_of_band_secret="oob-2fa-secret",
+    )
+    assert tok.token_id.startswith("atk-")
+    assert prod_mw.step_up.get_pending(conf.confirmation_id)["state"] == "TOKEN_ISSUED"

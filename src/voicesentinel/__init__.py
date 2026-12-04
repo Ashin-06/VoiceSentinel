@@ -2,7 +2,12 @@
 
 from voicesentinel.acoustic.speaker import SpeakerRegistry
 from voicesentinel.api import create_app, create_sim_app
-from voicesentinel.integrations import StepUpConfirmationFlow, VoiceSentinelMiddleware
+from voicesentinel.integrations import (
+    StepUpConfirmationFlow,
+    VoiceSentinelMiddleware,
+    issue_oob_receipt,
+    verify_spoken_transaction_approval,
+)
 from voicesentinel.models import (
     ActionPolicyRule,
     ActionSensitivity,
@@ -24,7 +29,7 @@ from voicesentinel.policy.token_store import TokenLifecycleStore
 from voicesentinel.policy.tool_registry import ToolRegistry
 from voicesentinel.policy.vishing_guard import VishingChallengeGuard
 
-__version__ = "5.1.0"
+__version__ = "5.2.0"
 
 __all__ = [
     "ActionPolicyRule",
@@ -52,4 +57,6 @@ __all__ = [
     "__version__",
     "create_app",
     "create_sim_app",
+    "issue_oob_receipt",
+    "verify_spoken_transaction_approval",
 ]

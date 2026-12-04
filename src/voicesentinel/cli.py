@@ -128,6 +128,7 @@ def middleware_demo() -> None:
     console.print(f"Initial verdict: [bold]{dec.verdict.value}[/bold] ({dec.confirmation_summary.human_summary if dec.confirmation_summary else ''})")
     tok = dec.authorization_token
     if tok is None and dec.confirmation_summary is not None:
+        phrase = dec.confirmation_summary.approval_phrase
         tok = mw.approve_step_up(
             confirmation_id=dec.confirmation_summary.confirmation_id,
             approver_speaker_id="alice",
@@ -135,6 +136,7 @@ def middleware_demo() -> None:
             sr=16000,
             tool_call=call,
             session_id=rep.session_id,
+            transcriber=lambda _a, _sr, p=phrase: p,
         )
     if tok is None:
         console.print("[red]No authorization token obtained.[/red]")

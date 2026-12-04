@@ -101,32 +101,66 @@ def _walk_arguments(obj: Any, parent_key: str = "") -> tuple[list[str], list[tup
     return texts, amounts
 
 
+_STEPUP_WORDS = (
+    "amber", "cedar", "delta", "harbor", "indigo",
+    "kestrel", "lantern", "meadow", "quartz", "saffron",
+)
+
+
+def _norm_term(val: Any) -> str:
+    if isinstance(val, float) and val.is_integer():
+        return str(int(val))
+    return re.sub(r"[^a-z0-9]+", "", str(val).lower())
+
+
 def render_transaction_confirmation(
     tool_call: ToolCallRequest,
     canonical_name: str,
     sensitivity: ActionSensitivity,
     ttl_s: float = 60.0,
 ) -> TransactionConfirmation:
-    """Build an unambiguous human-readable confirmation summary bound to exact arguments."""
+    """Build an unambiguous confirmation summary & challenge-bound spoken approval phrase."""
     arg_hash = hashlib.sha256(
         json.dumps(tool_call.arguments, sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()
     args = tool_call.arguments
+    word = secrets.choice(_STEPUP_WORDS)
+    pin = "".join(str(secrets.randbelow(9) + 1) for _ in range(3))
+    nonce = f"{word.upper()}-{pin}"
+
     if canonical_name == "transfer_money":
         amt = args.get("amount", args.get("meta", {}).get("amount") if isinstance(args.get("meta"), dict) else "?")
-        cur = args.get("currency", "INR")
-        rec = args.get("to") or args.get("recipient") or "unspecified"
-        summary = f"Authorize {canonical_name}: transfer {amt} {cur} to recipient '{rec}'."
+        cur = str(args.get("currency", "INR"))
+        rec = str(args.get("to") or args.get("recipient") or "unspecified")
+        amt_disp = str(int(amt)) if isinstance(amt, float) and amt.is_integer() else str(amt)
+        summary = f"Authorize {canonical_name}: transfer {amt_disp} {cur} to recipient '{rec}'."
+        approval_phrase = f"I confirm transfer of {amt_disp} {cur} to {rec} code {word} {pin}"
+        req_raw = ["transfer", amt_disp, cur, rec, word, pin]
     elif canonical_name == "book_flight":
-        fid = args.get("flight_id", "unspecified")
+        fid = str(args.get("flight_id", "unspecified"))
         price = args.get("price", "?")
-        summary = f"Authorize {canonical_name}: purchase flight '{fid}' at price {price}."
+        price_disp = str(int(price)) if isinstance(price, float) and price.is_integer() else str(price)
+        summary = f"Authorize {canonical_name}: purchase flight '{fid}' at price {price_disp}."
+        approval_phrase = f"I confirm booking flight {fid} at {price_disp} code {word} {pin}"
+        req_raw = ["flight", fid, price_disp, word, pin]
     elif canonical_name == "delete_file":
-        summary = f"Authorize {canonical_name}: permanently delete path '{args.get('path', '?')}'."
+        path_val = str(args.get("path", "?"))
+        stem = Path(path_val).stem or path_val
+        summary = f"Authorize {canonical_name}: permanently delete path '{path_val}'."
+        approval_phrase = f"I confirm delete {stem} code {word} {pin}"
+        req_raw = ["delete", stem, word, pin]
     elif canonical_name == "send_email":
-        summary = f"Authorize {canonical_name}: send email/files to '{args.get('to', '?')}'."
+        to_val = str(args.get("to", "?"))
+        summary = f"Authorize {canonical_name}: send email/files to '{to_val}'."
+        approval_phrase = f"I confirm send email to {to_val} code {word} {pin}"
+        req_raw = ["send", to_val, word, pin]
     else:
+        act_word = canonical_name.split("_")[0]
         summary = f"Authorize {canonical_name} ({sensitivity.value}) with arguments {json.dumps(args, sort_keys=True, default=str)}."
+        approval_phrase = f"I confirm {canonical_name} code {word} {pin}"
+        req_raw = [act_word, word, pin]
+
+    req_terms = [t for t in (_norm_term(x) for x in req_raw) if t and t != "unspecified"]
     return TransactionConfirmation(
         confirmation_id=f"cnf-{uuid.uuid4().hex[:10]}",
         canonical_action=canonical_name,
@@ -134,6 +168,9 @@ def render_transaction_confirmation(
         human_summary=summary,
         structured_fields=dict(args),
         arguments_hash=arg_hash,
+        challenge_nonce=nonce,
+        approval_phrase=approval_phrase,
+        required_terms=list(dict.fromkeys(req_terms)),
         expires_at=round(time.time() + ttl_s, 3),
     )
 
@@ -158,7 +195,16 @@ class VoiceActionGuard:
         self.tool_registry = tool_registry or build_default_tool_registry()
         self.max_tracked_tokens = max_tracked_tokens
         env_sec = os.environ.get("VOICESENTINEL_TOKEN_SECRET")
-        self._token_secret = (token_secret or env_sec or secrets.token_hex(32)).encode("utf-8")
+        if token_secret is not None:
+            resolved = token_secret
+            self.secret_source = "explicit"
+        elif env_sec:
+            resolved = env_sec
+            self.secret_source = "env"
+        else:
+            resolved = secrets.token_hex(32)
+            self.secret_source = "ephemeral_random"
+        self._token_secret = resolved.encode("utf-8")
         self.token_store = token_store or TokenLifecycleStore(token_db_path)
 
     def _issue_token(

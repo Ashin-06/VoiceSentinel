@@ -183,7 +183,7 @@ class DelegatedVoiceContext(BaseModel):
 
 
 class TransactionConfirmation(BaseModel):
-    """Structured human-readable confirmation summary bound to exact tool arguments (Priority #1)."""
+    """Structured human-readable confirmation summary bound to exact tool arguments & challenge nonce."""
 
     confirmation_id: str
     canonical_action: str
@@ -191,6 +191,10 @@ class TransactionConfirmation(BaseModel):
     human_summary: str
     structured_fields: dict[str, Any] = Field(default_factory=dict)
     arguments_hash: str
+    challenge_nonce: str = ""
+    approval_phrase: str = ""
+    required_terms: list[str] = Field(default_factory=list)
+    state: str = "PENDING"
     expires_at: float
 
 
