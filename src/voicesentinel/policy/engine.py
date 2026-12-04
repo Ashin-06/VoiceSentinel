@@ -11,7 +11,8 @@ import secrets
 import threading
 import time
 import uuid
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from voicesentinel.models import (
     ActionPolicyRule,
@@ -108,18 +109,37 @@ class VoiceActionGuard:
         policies: dict[str, ActionPolicyRule] | None = None,
         token_secret: str | None = None,
         tool_registry: ToolRegistry | None = None,
+        max_tracked_tokens: int = 1000,
     ) -> None:
         self.speaker_confidence_threshold = speaker_confidence_threshold
         self.prosody_risk_threshold = prosody_risk_threshold
         self.policies = {k.lower(): v for k, v in (policies or {}).items()}
         self.tool_registry = tool_registry or build_default_tool_registry()
+        self.max_tracked_tokens = max_tracked_tokens
         env_sec = os.environ.get("VOICESENTINEL_TOKEN_SECRET")
         self._token_secret = (token_secret or env_sec or secrets.token_hex(32)).encode("utf-8")
 
         self._tok_lock = threading.Lock()
         self._issued_tokens: dict[str, AuthorizationToken] = {}
-        self._consumed_tokens: set[str] = set()
-        self._revoked_tokens: dict[str, str] = {}
+        self._consumed_exp: dict[str, float] = {}
+        self._revoked_exp: dict[str, tuple[str, float]] = {}
+
+    def _prune_expired_tokens(self, now: float | None = None) -> int:
+        """Remove expired token state and cap tracked tokens to prevent unbounded memory growth."""
+        ts = float(now if now is not None else time.time())
+        removed = 0
+        for tid in [k for k, tok in self._issued_tokens.items() if tok.expires_at < ts]:
+            self._issued_tokens.pop(tid, None)
+            removed += 1
+        for tid in [k for k, exp in self._consumed_exp.items() if exp < ts]:
+            self._consumed_exp.pop(tid, None)
+        for tid in [k for k, (_, exp) in self._revoked_exp.items() if exp < ts]:
+            self._revoked_exp.pop(tid, None)
+        while len(self._issued_tokens) > self.max_tracked_tokens:
+            oldest = next(iter(self._issued_tokens))
+            self._issued_tokens.pop(oldest, None)
+            removed += 1
+        return removed
 
     def _issue_token(
         self,
@@ -135,7 +155,7 @@ class VoiceActionGuard:
         arg_hash = hashlib.sha256(
             json.dumps(tool_call.arguments, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
-        payload = f"{tid}|{session_id}|{speaker_id}|{canonical_action}|{arg_hash}|{exp}".encode("utf-8")
+        payload = f"{tid}|{session_id}|{speaker_id}|{canonical_action}|{arg_hash}|{exp}".encode()
         sig = hmac.new(self._token_secret, payload, hashlib.sha256).hexdigest()
         tok = AuthorizationToken(
             token_id=tid,
@@ -149,13 +169,17 @@ class VoiceActionGuard:
         )
         with self._tok_lock:
             self._issued_tokens[tid] = tok
+            self._prune_expired_tokens(now)
         return tok
 
     def revoke_token(self, token_id: str, reason: str = "owner_revoked") -> bool:
         """Revoke an authorization token before execution so executor rejects it."""
         with self._tok_lock:
-            existed = token_id in self._issued_tokens
-            self._revoked_tokens[token_id] = reason
+            tok = self._issued_tokens.get(token_id)
+            existed = tok is not None
+            exp = tok.expires_at if tok is not None else (time.time() + 300.0)
+            self._revoked_exp[token_id] = (reason, exp)
+            self._prune_expired_tokens()
         return existed
 
     def verify_token_detailed(
@@ -212,7 +236,7 @@ class VoiceActionGuard:
         payload = (
             f"{token.token_id}|{token.session_id}|{token.speaker_id}|"
             f"{token.tool_name}|{token.arguments_hash}|{token.expires_at}"
-        ).encode("utf-8")
+        ).encode()
         expected_sig = hmac.new(self._token_secret, payload, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected_sig, token.signature):
             return TokenVerificationResult(
@@ -223,15 +247,16 @@ class VoiceActionGuard:
             )
 
         with self._tok_lock:
-            if token.token_id in self._revoked_tokens:
+            self._prune_expired_tokens()
+            if token.token_id in self._revoked_exp:
                 return TokenVerificationResult(
                     valid=False,
-                    reason=f"TOKEN_REVOKED:{self._revoked_tokens[token.token_id]}",
+                    reason=f"TOKEN_REVOKED:{self._revoked_exp[token.token_id][0]}",
                     token_id=token.token_id,
                     canonical_action=canon_action,
                     revoked=True,
                 )
-            if token.token_id in self._consumed_tokens:
+            if token.token_id in self._consumed_exp:
                 return TokenVerificationResult(
                     valid=False,
                     reason="TOKEN_ALREADY_CONSUMED",
@@ -240,7 +265,7 @@ class VoiceActionGuard:
                     consumed=True,
                 )
             if consume_once:
-                self._consumed_tokens.add(token.token_id)
+                self._consumed_exp[token.token_id] = token.expires_at
 
         return TokenVerificationResult(
             valid=True,

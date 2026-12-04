@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import itertools
+
 import librosa
 import numpy as np
 
@@ -234,7 +236,7 @@ def diarize_and_attribute(
 
         # Merge adjacent sub-segments attributed to the exact same speaker
         raw_attrs: list[SpeakerAttribution] = []
-        for a, b in zip(split_points[:-1], split_points[1:]):
+        for a, b in itertools.pairwise(split_points):
             if b - a < int(0.25 * sr):
                 continue
             attr = registry.identify(audio[a:b], sr, round(a / sr, 3), round(b / sr, 3))

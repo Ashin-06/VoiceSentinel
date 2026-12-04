@@ -23,24 +23,32 @@ def resample_audio(audio: np.ndarray, orig_sr: int, target_sr: int = 16000) -> n
     return out.astype(np.float32)
 
 
-def _decode_with_pyav(source: Path | bytes) -> tuple[np.ndarray, int]:
-    """Decode arbitrary compressed audio (MP3, Opus, OGG, M4A) via PyAV without ffmpeg.exe."""
+MAX_DECODED_SECONDS = 120.0
+
+
+def _decode_with_pyav(source: Path | bytes, max_duration_s: float = MAX_DECODED_SECONDS) -> tuple[np.ndarray, int]:
+    """Decode arbitrary compressed audio (MP3, Opus, OGG, M4A) via PyAV with duration cap."""
     buf = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else str(source)
     chunks: list[np.ndarray] = []
     sample_rate = 16000
+    total_samples = 0
     with av.open(buf) as container:
         audio_stream = next((s for s in container.streams if s.type == "audio"), None)
         if audio_stream is None:
             raise ValueError("No audio stream found in input")
         sample_rate = int(audio_stream.rate or 16000)
+        max_samples = int(max_duration_s * sample_rate)
         resampler = av.AudioResampler(format="flt", layout="mono", rate=sample_rate)
         for frame in container.decode(audio_stream):
             resampled = resampler.resample(frame)
             if not isinstance(resampled, list):
                 resampled = [resampled]
             for rframe in resampled:
-                arr = rframe.to_ndarray()
-                chunks.append(arr.reshape(-1).astype(np.float32))
+                arr = rframe.to_ndarray().reshape(-1).astype(np.float32)
+                total_samples += len(arr)
+                if total_samples > max_samples:
+                    raise ValueError(f"Decoded audio exceeds maximum allowed duration ({max_duration_s}s)")
+                chunks.append(arr)
     if not chunks:
         return np.zeros(0, dtype=np.float32), sample_rate
     return np.concatenate(chunks), sample_rate
@@ -49,16 +57,25 @@ def _decode_with_pyav(source: Path | bytes) -> tuple[np.ndarray, int]:
 def load_audio(
     source: str | Path | bytes | bytearray,
     target_sr: int = 16000,
+    max_duration_s: float = MAX_DECODED_SECONDS,
 ) -> tuple[np.ndarray, int]:
-    """Load audio from path or raw bytes, returning mono float32 at target_sr."""
+    """Load audio from path or raw bytes with decoded-duration cap, returning mono float32 at target_sr."""
     try:
+        src_obj = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else str(source)
+        info = sf.info(src_obj)
+        if (info.frames / max(info.samplerate, 1)) > max_duration_s:
+            raise ValueError(f"Decoded audio exceeds maximum allowed duration ({max_duration_s}s)")
         if isinstance(source, (bytes, bytearray)):
             data, sr = sf.read(io.BytesIO(source), dtype="float32", always_2d=True)
         else:
             data, sr = sf.read(str(source), dtype="float32", always_2d=True)
         mono = data.mean(axis=1).astype(np.float32)
-    except Exception:
-        mono, sr = _decode_with_pyav(bytes(source) if isinstance(source, bytearray) else source)
+    except ValueError:
+        raise
+    except (sf.LibsndfileError, OSError, RuntimeError):
+        mono, sr = _decode_with_pyav(bytes(source) if isinstance(source, bytearray) else source, max_duration_s=max_duration_s)
+    if (len(mono) / max(sr, 1)) > max_duration_s:
+        raise ValueError(f"Decoded audio exceeds maximum allowed duration ({max_duration_s}s)")
     if sr != target_sr:
         mono = resample_audio(mono, sr, target_sr)
         sr = target_sr

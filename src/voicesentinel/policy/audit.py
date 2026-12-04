@@ -8,10 +8,11 @@ import json
 import os
 import secrets
 import threading
+from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import duckdb
 
@@ -77,29 +78,28 @@ class AuditLedger:
     def _compute_hash(
         self, seq: int, timestamp: str, session_id: str, event_type: str, payload_json: str, prev_hash: str
     ) -> str:
-        msg = f"{seq}|{timestamp}|{session_id}|{event_type}|{payload_json}|{prev_hash}".encode("utf-8")
+        msg = f"{seq}|{timestamp}|{session_id}|{event_type}|{payload_json}|{prev_hash}".encode()
         return hmac.new(self._secret, msg, hashlib.sha256).hexdigest()
 
     def append(self, session_id: str, event_type: str, payload: dict[str, Any]) -> AuditEntry:
         payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
-        ts = datetime.now(timezone.utc).isoformat()
-        with self._lock:
-            with self._conn() as con:
-                row = con.execute(
-                    "SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1"
-                ).fetchone()
-                if row is None:
-                    seq = 1
-                    prev_hash = GENESIS_HASH
-                else:
-                    seq = int(row[0]) + 1
-                    prev_hash = str(row[1])
+        ts = datetime.now(UTC).isoformat()
+        with self._lock, self._conn() as con:
+            row = con.execute(
+                "SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                seq = 1
+                prev_hash = GENESIS_HASH
+            else:
+                seq = int(row[0]) + 1
+                prev_hash = str(row[1])
 
-                entry_hash = self._compute_hash(seq, ts, session_id, event_type, payload_json, prev_hash)
-                con.execute(
-                    "INSERT INTO audit_logs VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    [seq, ts, session_id, event_type, payload_json, prev_hash, entry_hash],
-                )
+            entry_hash = self._compute_hash(seq, ts, session_id, event_type, payload_json, prev_hash)
+            con.execute(
+                "INSERT INTO audit_logs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [seq, ts, session_id, event_type, payload_json, prev_hash, entry_hash],
+            )
         return AuditEntry(
             seq=seq,
             timestamp=ts,
@@ -109,6 +109,11 @@ class AuditLedger:
             prev_hash=prev_hash,
             entry_hash=entry_hash,
         )
+
+    def count_entries(self) -> int:
+        with self._lock, self._conn() as con:
+            row = con.execute("SELECT COUNT(*) FROM audit_logs").fetchone()
+        return int(row[0]) if row else 0
 
     def list_entries(self, limit: int = 100, offset: int = 0) -> list[AuditEntry]:
         with self._lock, self._conn() as con:

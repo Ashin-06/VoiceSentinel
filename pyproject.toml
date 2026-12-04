@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "voicesentinel"
-version = "3.0.0"
+version = "4.0.0"
 description = "Speaker-attributed instruction integrity, acoustic liveness, prosodic firewall, speech memory quarantine, anti-vishing challenge-response, and reversibility-aware tool authorization for voice AI agents"
 readme = "README.md"
 license = { text = "MIT" }
@@ -53,6 +53,7 @@ dev = [
     "pytest>=8.2.0",
     "pytest-asyncio>=0.24.0",
     "httpx>=0.27.0",
+    "ruff>=0.7.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -64,4 +65,14 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 filterwarnings = [
     "ignore:invalid value encountered in cast:RuntimeWarning:numba",
+]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Depends",
+    "fastapi.File",
+    "fastapi.Form",
+    "fastapi.Header",
+    "typer.Argument",
+    "typer.Option",
 ]

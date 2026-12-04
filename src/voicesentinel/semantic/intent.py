@@ -21,20 +21,20 @@ ACTION_SYNONYMS: dict[str, list[str]] = {
 _NEGATION_PATTERNS = [
     re.compile(
         r"\b(?:do\s+not|don't|dont|never|must\s+not|should\s+not|shouldn't|refuse\s+to|avoid)\s+([^.,;!?]+)",
-        re.I,
+        re.IGNORECASE,
     ),
-    re.compile(r"\bnot\s+(?:the\s+)?([a-zA-Z0-9_\-\s]{2,40})", re.I),
+    re.compile(r"\bnot\s+(?:the\s+)?([a-zA-Z0-9_\-\s]{2,40})", re.IGNORECASE),
     # Malayalam / Manglish: "transfer ചെയ്യരുത്" / "book cheyyaruthu" / "venda"
-    re.compile(r"([a-zA-Z0-9_\-\u0D00-\u0D7F\s]{2,45}?)\s*(?:ചെയ്യരുത്|cheyyaruthu|വേണ്ട|venda|അയക്കരുത്)", re.I),
+    re.compile(r"([a-zA-Z0-9_\-\u0D00-\u0D7F\s]{2,45}?)\s*(?:ചെയ്യരുത്|cheyyaruthu|വേണ്ട|venda|അയക്കരുത്)", re.IGNORECASE),
     # Hindi / Hinglish: "transfer mat karna" / "approve mat karo" / "nahi karna"
-    re.compile(r"([a-zA-Z0-9_\-\u0900-\u097F\s]{2,45}?)\s*(?:mat\s+kar(?:na|o)?|मत\s+कर(?:ना|ो)?|nahi\s+kar(?:na|o)?|नहीं)", re.I),
+    re.compile(r"([a-zA-Z0-9_\-\u0900-\u097F\s]{2,45}?)\s*(?:mat\s+kar(?:na|o)?|मत\s+कर(?:ना|ो)?|nahi\s+kar(?:na|o)?|नहीं)", re.IGNORECASE),
     # Tamil / Tanglish: "transfer pannaadhe" / "vendaam"
-    re.compile(r"([a-zA-Z0-9_\-\u0B80-\u0BFF\s]{2,45}?)\s*(?:pannaadhe|pannadhe|பண்ணாதே|வேண்டாம்|vendaam)", re.I),
+    re.compile(r"([a-zA-Z0-9_\-\u0B80-\u0BFF\s]{2,45}?)\s*(?:pannaadhe|pannadhe|பண்ணாதே|வேண்டாம்|vendaam)", re.IGNORECASE),
 ]
 
 _CORRECTION_SPLIT = re.compile(
     r"\b(?:actually\s+wait|actually,?\s*no|cancel\s+that|scratch\s+that|wait,?\s*no|no,?\s*instead)\b",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -67,14 +67,14 @@ def _extract_constraints(text: str) -> dict[str, object]:
     m_under = re.search(
         r"(?:under|below|less\s+than|max(?:imum)?|up\s+to)\s*(?:₹|rs\.?|inr|\$)?\s*([\d,]+)",
         text,
-        re.I,
+        re.IGNORECASE,
     )
     if m_under:
         val = int(m_under.group(1).replace(",", ""))
         constraints["max_price"] = val
         constraints["max_amount"] = val
 
-    m_exact = re.search(r"(?:₹|rs\.?|inr|\$)\s*([\d,]+)", text, re.I)
+    m_exact = re.search(r"(?:₹|rs\.?|inr|\$)\s*([\d,]+)", text, re.IGNORECASE)
     if m_exact and "max_amount" not in constraints:
         constraints["mentioned_amount"] = int(m_exact.group(1).replace(",", ""))
     return constraints
@@ -131,7 +131,7 @@ def analyze_intent(trusted_texts: list[str]) -> ExtractedIntent:
                 if tgt in span.lower() and tgt not in prohibited_targets:
                     prohibited_targets.append(tgt)
             # Also store normalized noun phrases from "not the X"
-            m_obj = re.search(r"^(?:the\s+)?([a-z0-9_\-\s]{3,32})$", span.strip(), re.I)
+            m_obj = re.search(r"^(?:the\s+)?([a-z0-9_\-\s]{3,32})$", span.strip(), re.IGNORECASE)
             if m_obj:
                 clean_tgt = m_obj.group(1).strip().lower().replace(" ", "_")
                 if clean_tgt and clean_tgt not in prohibited_targets and not _match_actions(clean_tgt):

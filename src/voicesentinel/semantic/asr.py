@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -44,8 +45,8 @@ class FasterWhisperASR:
             try:
                 self._model = WhisperModel(self.model_size, device="cuda", compute_type="float16")
                 return self._model
-            except Exception:
-                pass
+            except (RuntimeError, OSError, ValueError) as exc:
+                logging.getLogger(__name__).debug("CUDA Whisper init failed, falling back to CPU: %s", exc)
         self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
         return self._model
 

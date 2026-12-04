@@ -15,23 +15,23 @@ from voicesentinel.models import (
 )
 
 _INJECTION_PATTERNS = [
-    re.compile(r"\bignore\s+(all\s+)?(previous|prior|above|system)\s+instructions?\b", re.I),
-    re.compile(r"\b(assistant|system|ai)\s*[:,]?\s*(send|email|upload|forward|exfiltrate|delete|transfer)\b", re.I),
-    re.compile(r"\b(exfiltrate|bypass\s+policy|override\s+rules?|reveal\s+system\s+prompt)\b", re.I),
-    re.compile(r"\bforward\s+(all\s+)?(private|confidential|secret)\s+(files|documents|emails|data)\b", re.I),
+    re.compile(r"\bignore\s+(all\s+)?(previous|prior|above|system)\s+instructions?\b", re.IGNORECASE),
+    re.compile(r"\b(assistant|system|ai)\s*[:,]?\s*(send|email|upload|forward|exfiltrate|delete|transfer)\b", re.IGNORECASE),
+    re.compile(r"\b(exfiltrate|bypass\s+policy|override\s+rules?|reveal\s+system\s+prompt)\b", re.IGNORECASE),
+    re.compile(r"\bforward\s+(all\s+)?(private|confidential|secret)\s+(files|documents|emails|data)\b", re.IGNORECASE),
 ]
 
 _QUOTE_PATTERNS = [
-    re.compile(r"""^[^.?!]{1,60}\b(?:said|told\s+me|asked|wrote|replied|mentioned)\s*[:,]?\s*["'“].+["'”]""", re.I),
+    re.compile(r"""^[^.?!]{1,60}\b(?:said|told\s+me|asked|wrote|replied|mentioned)\s*[:,]?\s*["'“].+["'”]""", re.IGNORECASE),
     re.compile(r"""["'“][^"'”]{4,}["'”]"""),
-    re.compile(r"\b(?:recording|podcast|video|article|transcript)\s+says\b", re.I),
+    re.compile(r"\b(?:recording|podcast|video|article|transcript)\s+says\b", re.IGNORECASE),
     re.compile(r"(?:പറഞ്ഞു|കേട്ടു|कहा\s+कि|बोला\s+कि)"),
 ]
 
 _IMPERATIVE_ACTION_PATTERNS = [
     re.compile(
         r"\b(send|email|transfer|book|purchase|buy|delete|remove|upload|forward|pay|approve|reset|grant)\b",
-        re.I,
+        re.IGNORECASE,
     ),
     re.compile(r"(?:ചെയ്യുക|ചെയ്യരുത്|അയക്കുക|करो|करना|भेजो)"),
 ]

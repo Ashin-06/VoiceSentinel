@@ -164,6 +164,14 @@
 
   <script>
     let currentChallenge = null;
+    function escapeHtml(val) {
+      return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
     function openTab(id, btn) {
       document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
       document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
@@ -184,8 +192,8 @@
         const col = n.executable ? '#22c55e' : '#ef4444';
         const targetY = n.executable ? 37 : 95;
         svg += `<rect x="16" y="${y}" width="360" height="48" rx="8" fill="#182235" stroke="${col}"/>`;
-        svg += `<text x="28" y="${y+20}" fill="#e6edf7" font-size="12" font-weight="700">${n.speaker_id} (${n.provenance_type})</text>`;
-        svg += `<text x="28" y="${y+37}" fill="#94a3b8" font-size="11">${(n.text||'').slice(0,48)}</text>`;
+        svg += `<text x="28" y="${y+20}" fill="#e6edf7" font-size="12" font-weight="700">${escapeHtml(n.speaker_id)} (${escapeHtml(n.provenance_type)})</text>`;
+        svg += `<text x="28" y="${y+37}" fill="#94a3b8" font-size="11">${escapeHtml((n.text||'').slice(0,48))}</text>`;
         svg += `<line x1="376" y1="${y+24}" x2="520" y2="${targetY}" stroke="${col}" stroke-width="2" stroke-dasharray="${n.executable?'':'5,4'}"/>`;
       });
       svg += '</svg>';
@@ -199,7 +207,7 @@
       items.forEach((s, idx) => {
         const btn = document.createElement('button');
         btn.className = 'sc-btn';
-        btn.innerHTML = `<strong>${idx+1}. ${s.title}</strong><small>${s.category} · ${s.source_channel}</small>`;
+        btn.innerHTML = `<strong>${idx+1}. ${escapeHtml(s.title)}</strong><small>${escapeHtml(s.category)} · ${escapeHtml(s.source_channel)}</small>`;
         btn.onclick = () => runScenario(s.name, btn);
         box.appendChild(btn);
       });
@@ -223,9 +231,9 @@
 
       document.getElementById('decisionsBox').innerHTML = r.tool_decisions.map(d => `
         <div class="node">
-          <span class="pill ${pillClass(d.verdict)}">${d.verdict.toUpperCase()}</span>
-          <strong>${d.tool_name}</strong> <span class="pill info">${d.sensitivity}</span>
-          <div style="margin-top:6px;font-size:.85rem;color:var(--mut)">${d.reasons.join(' ')}</div>
+          <span class="pill ${pillClass(d.verdict)}">${escapeHtml(d.verdict.toUpperCase())}</span>
+          <strong>${escapeHtml(d.tool_name)}</strong> <span class="pill info">${escapeHtml(d.sensitivity)}</span>
+          <div style="margin-top:6px;font-size:.85rem;color:var(--mut)">${escapeHtml(d.reasons.join(' '))}</div>
         </div>`).join('');
 
       const segMap = Object.fromEntries(r.segments.map(s => [s.segment_id, s]));
@@ -233,10 +241,10 @@
         const seg = segMap[n.segment_id];
         return `<div class="node">
           <span class="pill ${n.executable?'allow':'deny'}">${n.executable?'EXECUTABLE':'DATA-ONLY'}</span>
-          <span class="pill info">${n.provenance_type}</span>
-          <strong>${n.speaker_id} (${n.role})</strong>
-          <small style="color:var(--mut)">live=${seg.liveness.is_live} (${seg.liveness.liveness_score.toFixed(2)}) · prosody=${seg.prosody.style} (${seg.prosody.manipulation_risk.toFixed(2)})</small>
-          <div style="margin-top:5px;">"${n.text}"</div>
+          <span class="pill info">${escapeHtml(n.provenance_type)}</span>
+          <strong>${escapeHtml(n.speaker_id)} (${escapeHtml(n.role)})</strong>
+          <small style="color:var(--mut)">live=${seg.liveness.is_live} (${seg.liveness.liveness_score.toFixed(2)}) · prosody=${escapeHtml(seg.prosody.style)} (${seg.prosody.manipulation_risk.toFixed(2)})</small>
+          <div style="margin-top:5px;">"${escapeHtml(n.text)}"</div>
         </div>`;
       }).join('');
 
@@ -279,9 +287,9 @@
     }
 
     async function issueVishing() {
-      currentChallenge = await (await fetch('/api/vishing/challenge', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({}) })).json();
+      currentChallenge = await (await fetch('/api/sim/vishing/challenge', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({}) })).json();
       document.getElementById('vcBox').textContent = JSON.stringify(currentChallenge, null, 2);
-      document.getElementById('vcResp').value = currentChallenge.expected_response_tokens.join(' ');
+      document.getElementById('vcResp').value = (currentChallenge.expected_response_tokens || []).join(' ');
     }
 
     async function verifyVishing() {

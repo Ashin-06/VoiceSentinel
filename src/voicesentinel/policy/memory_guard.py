@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Iterator
 
 import duckdb
 
@@ -22,11 +22,11 @@ from voicesentinel.models import (
 )
 
 _MEMORY_WRITE_PATTERNS = [
-    re.compile(r"\bremember\s+(?:that\s+)?(.+)", re.I),
-    re.compile(r"\bfrom\s+now\s+on[,\s]+(.+)", re.I),
-    re.compile(r"\b(?:update|set|save|change)\s+my\s+(?:default\s+)?([a-z0-9_\s]{2,32}?)\s+(?:to|as|is)\s+(.+)", re.I),
-    re.compile(r"\balways\s+(?:forward|send|route|use)\s+(.+)", re.I),
-    re.compile(r"(?:ഓർക്കുക|yaad\s+rakhna|याद\s+रखना)[:\s,]*(.+)", re.I),
+    re.compile(r"\bremember\s+(?:that\s+)?(.+)", re.IGNORECASE),
+    re.compile(r"\bfrom\s+now\s+on[,\s]+(.+)", re.IGNORECASE),
+    re.compile(r"\b(?:update|set|save|change)\s+my\s+(?:default\s+)?([a-z0-9_\s]{2,32}?)\s+(?:to|as|is)\s+(.+)", re.IGNORECASE),
+    re.compile(r"\balways\s+(?:forward|send|route|use)\s+(.+)", re.IGNORECASE),
+    re.compile(r"(?:ഓർക്കുക|yaad\s+rakhna|याद\s+रखना)[:\s,]*(.+)", re.IGNORECASE),
 ]
 
 
@@ -132,7 +132,7 @@ class ProvenanceMemoryGuard:
             memory_key=key,
             memory_value=val,
             raw_text=node.text,
-            timestamp=datetime.now(timezone.utc).isoformat(),
+            timestamp=datetime.now(UTC).isoformat(),
         )
         with self._conn() as con:
             con.execute(

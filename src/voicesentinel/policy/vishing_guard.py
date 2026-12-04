@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
 
 import duckdb
 import numpy as np
@@ -85,7 +86,7 @@ class VishingChallengeGuard:
     def _sign(
         self, challenge_id: str, session_id: str, expected_tokens: list[str], expires_at: float
     ) -> str:
-        payload = f"{challenge_id}|{session_id}|{' '.join(expected_tokens)}|{expires_at:.3f}".encode("utf-8")
+        payload = f"{challenge_id}|{session_id}|{' '.join(expected_tokens)}|{expires_at:.3f}".encode()
         return hmac.new(self._secret, payload, hashlib.sha256).hexdigest()
 
     def to_public(self, challenge: VishingChallenge) -> PublicVishingChallenge:
@@ -231,8 +232,8 @@ class VishingChallengeGuard:
             except Exception:
                 try:
                     con.execute("ROLLBACK")
-                except Exception:
-                    pass
+                except duckdb.Error as rb_exc:
+                    logging.getLogger(__name__).debug("Rollback skipped: %s", rb_exc)
                 raise
 
     def verify_response(

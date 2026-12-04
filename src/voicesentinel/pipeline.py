@@ -236,7 +236,7 @@ class VoiceSentinelPipeline:
                 ],
                 "memory_quarantined": sum(1 for m in memory_events if m.quarantined),
             },
-            tool_versions={"voicesentinel": "3.0.0", "asr": self.asr.name},
+            tool_versions={"voicesentinel": "4.0.0", "asr": self.asr.name},
         )
 
         return AnalysisReport(

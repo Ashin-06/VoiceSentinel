@@ -10,7 +10,10 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from voicesentinel.benchmark.runner import build_default_pipeline_and_scenarios, run_benchmark
+from voicesentinel.benchmark.runner import (
+    build_default_pipeline_and_scenarios,
+    run_benchmark,
+)
 from voicesentinel.policy.audit import AuditLedger
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -83,8 +86,13 @@ def verify_audit(db_path: Path = typer.Option(..., help="Path to DuckDB audit le
 
 
 @app.command()
-def serve(host: str = "127.0.0.1", port: int = 8001) -> None:
-    """Launch the VoiceSentinel FastAPI Security Operations Dashboard."""
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 8001,
+    sim: bool = typer.Option(False, help="Run the isolated simulation sandbox app instead of production"),
+) -> None:
+    """Launch the VoiceSentinel FastAPI server (production by default, --sim for sandbox)."""
     import uvicorn
 
-    uvicorn.run("voicesentinel.api:app", host=host, port=port, reload=False)
+    target = "voicesentinel.api:sim_app" if sim else "voicesentinel.api:app"
+    uvicorn.run(target, host=host, port=port, reload=False)
