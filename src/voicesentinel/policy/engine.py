@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from voicesentinel._ct import ct_eq
 from voicesentinel.models import (
     ActionPolicyRule,
     ActionSensitivity,
@@ -260,7 +261,7 @@ class VoiceActionGuard:
         arg_hash = hashlib.sha256(
             json.dumps(tool_call.arguments, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
-        if not hmac.compare_digest(arg_hash, confirmation.arguments_hash):
+        if not ct_eq(arg_hash, confirmation.arguments_hash):
             raise PermissionError("Confirmation arguments_hash mismatch (argument tampering detected).")
         arg_violations = self.tool_registry.validate_arguments(canon_action, tool_call.arguments)
         if arg_violations:
@@ -287,7 +288,7 @@ class VoiceActionGuard:
         arg_hash = hashlib.sha256(
             json.dumps(tool_call.arguments, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
-        if token.tool_name != canon_action or not hmac.compare_digest(arg_hash, token.arguments_hash):
+        if token.tool_name != canon_action or not ct_eq(arg_hash, token.arguments_hash):
             raise PermissionError("Cannot seal envelope: token does not match tool call action or arguments_hash.")
         env_id = f"env-{uuid.uuid4().hex[:10]}"
         msg = (
@@ -314,7 +315,7 @@ class VoiceActionGuard:
         arg_hash = hashlib.sha256(
             json.dumps(envelope.arguments, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
-        if not hmac.compare_digest(arg_hash, envelope.arguments_hash):
+        if not ct_eq(arg_hash, envelope.arguments_hash):
             return False
         if envelope.token.token_id != envelope.token_id or envelope.token.tool_name != envelope.canonical_action:
             return False
@@ -324,7 +325,7 @@ class VoiceActionGuard:
             f"{envelope.arguments_hash}|{envelope.expires_at}"
         ).encode()
         expected = hmac.new(self._token_secret, msg, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(expected, envelope.envelope_signature)
+        return ct_eq(expected, envelope.envelope_signature)
 
     def verify_token_detailed(
         self,
@@ -359,7 +360,7 @@ class VoiceActionGuard:
         arg_hash = hashlib.sha256(
             json.dumps(tool_call.arguments, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
-        if not hmac.compare_digest(arg_hash, token.arguments_hash):
+        if not ct_eq(arg_hash, token.arguments_hash):
             return TokenVerificationResult(
                 valid=False,
                 reason="TOKEN_ARGUMENTS_HASH_MISMATCH",
@@ -372,7 +373,7 @@ class VoiceActionGuard:
             f"{token.tool_name}|{token.arguments_hash}|{token.expires_at}"
         ).encode()
         expected_sig = hmac.new(self._token_secret, payload, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected_sig, token.signature):
+        if not ct_eq(expected_sig, token.signature):
             return TokenVerificationResult(
                 valid=False, reason="TOKEN_INVALID_SIGNATURE", token_id=token.token_id, canonical_action=canon_action
             )

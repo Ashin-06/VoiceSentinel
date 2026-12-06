@@ -16,6 +16,7 @@ from typing import Any
 
 import duckdb
 
+from voicesentinel._ct import ct_eq
 from voicesentinel.models import AuditEntry
 
 GENESIS_HASH = "0" * 64
@@ -159,7 +160,7 @@ class AuditLedger:
                     entry.payload_json,
                     entry.prev_hash,
                 )
-                if not hmac.compare_digest(recomputed, entry.entry_hash):
+                if not ct_eq(recomputed, entry.entry_hash):
                     errors.append(f"HMAC signature mismatch at seq={entry.seq} (payload or metadata tampered)")
                 expected_prev = entry.entry_hash
                 expected_seq = entry.seq + 1
