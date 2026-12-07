@@ -18,5 +18,9 @@ jobs:
         run: uv sync --frozen
       - name: Lint with ruff
         run: uv run ruff check .
+      - name: Type-check with mypy
+        run: uv run mypy --ignore-missing-imports src
+      - name: Build Docker image
+        run: docker build -q -t ci-image .
       - name: Run pytest
         run: uv run pytest -v

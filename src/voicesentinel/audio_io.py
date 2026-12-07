@@ -26,7 +26,7 @@ def resample_audio(audio: np.ndarray, orig_sr: int, target_sr: int = 16000) -> n
 MAX_DECODED_SECONDS = 120.0
 
 
-def _decode_with_pyav(source: Path | bytes, max_duration_s: float = MAX_DECODED_SECONDS) -> tuple[np.ndarray, int]:
+def _decode_with_pyav(source: Path | str | bytes, max_duration_s: float = MAX_DECODED_SECONDS) -> tuple[np.ndarray, int]:
     """Decode arbitrary compressed audio (MP3, Opus, OGG, M4A) via PyAV with duration cap."""
     buf = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else str(source)
     chunks: list[np.ndarray] = []
