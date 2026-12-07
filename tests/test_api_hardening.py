@@ -21,3 +21,14 @@ def test_failed_auth_is_rate_limited_per_ip():
     codes = [client.post("/api/vishing/challenge", headers={"X-Admin-Token": f"bad-{i}"}).status_code for i in range(11)]
     assert codes[:10] == [401] * 10 and codes[10] == 429, codes
     assert client.post("/api/vishing/challenge", headers={"X-Admin-Token": "good-token"}).status_code not in (401, 429)
+
+
+def test_metrics_requires_auth_and_counts_requests_with_request_id():
+    client = TestClient(create_app(admin_token="good-token"))
+    hdr = {"X-Admin-Token": "good-token"}
+    assert client.get("/metrics").status_code == 401
+    r = client.get("/health", headers={"X-Request-ID": "abc-123"})
+    assert r.headers["X-Request-ID"] == "abc-123"
+    assert len(client.get("/health", headers={"X-Request-ID": "bad id\n"}).headers["X-Request-ID"]) == 32
+    body = client.get("/metrics", headers=hdr).text
+    assert 'path="/health",status="200"} 2' in body and "_http_request_duration_seconds_total" in body
