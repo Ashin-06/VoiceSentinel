@@ -23,6 +23,7 @@ import librosa
 import numpy as np
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from voicesentinel._ct import ct_eq
 from voicesentinel.acoustic.vad import segment_speech
 from voicesentinel.models import SpeakerAttribution, SpeakerRole
 
@@ -387,7 +388,7 @@ class SpeakerRegistry:
                     "changed_by": c_by,
                     "authorized_by": a_by,
                     "reason": rsn,
-                    "signature_valid": hmac.compare_digest(expected, sig),
+                    "signature_valid": ct_eq(expected, sig),
                 }
             )
         return out
