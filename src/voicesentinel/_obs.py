@@ -14,6 +14,11 @@ from fastapi.params import Depends
 from fastapi.responses import PlainTextResponse
 
 log = logging.getLogger("voicesentinel.access")
+if not logging.getLogger().handlers and not log.handlers:  # no app logging config: still emit access lines
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(message)s"))
+    log.addHandler(_h)
+    log.setLevel(logging.INFO)
 _SAFE_RID = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 

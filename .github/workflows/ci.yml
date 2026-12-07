@@ -22,5 +22,10 @@ jobs:
         run: uv run mypy --ignore-missing-imports src
       - name: Build Docker image
         run: docker build -q -t ci-image .
+      - name: Smoke-test the container
+        run: |
+          docker run -d --name smoke -p 8001:8001 ci-image
+          for i in $(seq 1 30); do curl -sf localhost:8001/health && exit 0; sleep 2; done
+          docker logs smoke; exit 1
       - name: Run pytest
         run: uv run pytest -v
