@@ -26,6 +26,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from voicesentinel._ct import ct_eq
+from voicesentinel._obs import install_observability
 from voicesentinel.acoustic.speaker import SpeakerRegistry
 from voicesentinel.audio_io import load_audio, simulate_replay, synthesize_formant_voice
 from voicesentinel.benchmark.runner import (
@@ -48,6 +49,7 @@ from voicesentinel.policy.vishing_guard import VishingChallengeGuard
 WEB_INDEX = Path(__file__).parent / "web" / "index.html"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB hard upload limit
 ALL_PERMISSIONS = {
+    "metrics",
     "enroll",
     "role_change",
     "read_memory",
@@ -254,6 +256,8 @@ def create_app(
         return data
 
     # Minimal unauthenticated health probe (no speaker IDs or internal state)
+    install_observability(app, [Depends(require_permission("metrics", "metrics"))])
+
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "service": "voicesentinel", "version": "5.6.0"}

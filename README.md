@@ -74,4 +74,6 @@ docker build -t voicesentinel .
 docker run -p 8001:8001 -e VOICESENTINEL_ENV=production ... voicesentinel
 ```
 
+Prebuilt images: `ghcr.io/ashin-06/voicesentinel:latest` (published on each `v*` tag). `GET /metrics` serves Prometheus counters (auth required); every response carries `X-Request-ID` and one JSON access-log line.
+
 Production mode refuses to start without its required secrets (see the API section). Failed logins are limited to 10 per minute per client IP.
