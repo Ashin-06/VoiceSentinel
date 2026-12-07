@@ -87,11 +87,11 @@ class RateLimiter:
         if self.trust_proxy:
             xff = request.headers.get("x-forwarded-for", "")
             if xff.strip():
-                return f"ip:{xff.split(',')[0].strip()}"
+                return f"ip:{xff.split(',')[-1].strip()}"  # last hop = added by our trusted proxy; earlier entries are client-controlled
         return f"ip:{request.client.host if request.client else 'unknown'}"
 
     def check(self, key: str) -> None:
-        now = time.time()
+        now = time.monotonic()  # immune to wall-clock jumps
         cutoff = now - self.window_seconds
         with self._lock:
             if len(self._hits) >= self.max_keys and key not in self._hits:
@@ -171,6 +171,7 @@ def create_app(
     vishing_db_path: str | Path = ":memory:",
     token_db_path: str | Path = ":memory:",
     speaker_db_path: str | Path = ":memory:",
+    replay_db_path: str | Path | None = None,
     biometric_key: str | None = None,
     pipeline: VoiceSentinelPipeline | None = None,
 ) -> FastAPI:
@@ -200,7 +201,7 @@ def create_app(
         if missing:
             raise RuntimeError(f"Production mode startup blocked — missing persisted config: {', '.join(missing)}")
 
-    app = FastAPI(title="VoiceSentinel Production Security API", version="5.7.0")
+    app = FastAPI(title="VoiceSentinel Production Security API", version="5.8.0")
     _register_exception_handlers(app)
 
     resolved_token = admin_token or env_admin or secrets.token_urlsafe(24)
@@ -217,11 +218,14 @@ def create_app(
         guard=VoiceActionGuard(token_db_path=token_db_path),
         audit_ledger=AuditLedger(audit_db_path),
         memory_guard=ProvenanceMemoryGuard(memory_db_path),
-        replay_guard=ReplayFingerprintGuard(),
+        # Default lives beside the token DB so every worker sharing it also shares replay history.
+        replay_guard=ReplayFingerprintGuard(db_path=str(replay_db_path) if replay_db_path else (
+            None if str(token_db_path) == ":memory:" else str(Path(token_db_path).with_suffix(".replay.sqlite"))
+        )),
     )
     vishing_guard = VishingChallengeGuard(db_path=vishing_db_path)
     limiter = RateLimiter(max_requests=rate_limit_per_min, window_seconds=60.0, trust_proxy=trust_proxy)
-    auth_failures = RateLimiter(max_requests=10, window_seconds=60.0, trust_proxy=trust_proxy)  # 401s per client IP
+    auth_failures = RateLimiter(max_requests=30, window_seconds=60.0, trust_proxy=trust_proxy)  # 401s per client IP
 
     def _authenticate(x_admin_token: str | None, x_service_token: str | None = None) -> tuple[str, set[str]]:
         token = x_service_token or x_admin_token
@@ -262,7 +266,7 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "voicesentinel", "version": "5.7.0"}
+        return {"status": "ok", "service": "voicesentinel", "version": "5.8.0"}
 
     @app.post("/api/enroll")
     async def api_enroll(
@@ -317,13 +321,18 @@ def create_app(
         caller_id: str = Depends(require_permission("analyze", "analyze")),
     ) -> dict[str, object]:
         """Authenticated production audio analysis with channel attestation & ToolRegistry sensitivity."""
-        if channel_attestation_map is not None:
-            allowed_channels = channel_attestation_map.get(caller_id, set())
-            if source_channel not in allowed_channels:
-                raise HTTPException(
-                    status_code=403,
-                    detail=f"CHANNEL_NOT_ATTESTED: caller '{caller_id}' cannot assert channel '{source_channel.value}'.",
-                )
+        # Fail closed: without an attestation map an API client can only submit uploaded media; a caller
+        # must never be able to relabel an upload as a trusted live channel (e.g. DIRECT_MIC).
+        allowed_channels = (
+            channel_attestation_map.get(caller_id, set())
+            if channel_attestation_map is not None
+            else {SourceChannel.UPLOADED_MEDIA}
+        )
+        if source_channel not in allowed_channels:
+            raise HTTPException(
+                status_code=403,
+                detail=f"CHANNEL_NOT_ATTESTED: caller '{caller_id}' cannot assert channel '{source_channel.value}'.",
+            )
         raw = await _read_bounded(file)
         audio, sr = load_audio(raw, target_sr=16000)
         try:
@@ -446,6 +455,20 @@ def create_app(
         ok, errs = prod_pipeline.audit.verify_chain()
         return {"verified": ok, "errors": errs, "total_entries": prod_pipeline.audit.count_entries()}
 
+    ws_tickets: dict[str, tuple[str, set[str], float]] = {}
+    ws_ticket_lock = threading.Lock()
+
+    @app.post("/api/ws-ticket")
+    def ws_ticket(caller_id: str = Depends(require_permission("ws_monitor", "ws_ticket"))) -> dict[str, object]:
+        """Single-use 30 s ticket so browsers never put a long-lived token in a WebSocket URL."""
+        ticket = secrets.token_urlsafe(32)
+        now = time.time()
+        with ws_ticket_lock:
+            for t in [t for t, (_, _, exp) in ws_tickets.items() if exp < now]:
+                ws_tickets.pop(t, None)
+            ws_tickets[ticket] = (caller_id, set(identities[caller_id][1]), now + 30.0)
+        return {"ticket": ticket, "expires_in_s": 30}
+
     @app.websocket("/ws/monitor")
     async def ws_monitor(websocket: WebSocket) -> None:
         if allowed_origins is not None:
@@ -453,9 +476,19 @@ def create_app(
             if origin and origin not in allowed_origins:
                 await websocket.close(code=1008)
                 return
-        token = websocket.headers.get("x-admin-token") or websocket.headers.get("x-service-token") or websocket.query_params.get("token")
+        token = websocket.headers.get("x-admin-token") or websocket.headers.get("x-service-token")
+        ticket = websocket.query_params.get("ticket")
         try:
-            _aid, perms = _authenticate(token, None)
+            if token:
+                _aid, perms = _authenticate(token, None)
+            elif ticket:
+                with ws_ticket_lock:
+                    entry = ws_tickets.pop(ticket, None)  # single use
+                if entry is None or entry[2] < time.time():
+                    raise HTTPException(status_code=401, detail="Invalid or expired WebSocket ticket.")
+                _aid, perms = entry[0], entry[1]
+            else:
+                raise HTTPException(status_code=401, detail="WebSocket auth requires a header token or ?ticket=.")
             if "ws_monitor" not in perms:
                 await websocket.close(code=1008)
                 return
@@ -481,7 +514,7 @@ def create_app(
 
 def create_sim_app() -> FastAPI:
     """Isolated Simulation & Benchmark FastAPI App with separate ephemeral keys & synthetic pipeline."""
-    sim_fastapi = FastAPI(title="VoiceSentinel Simulation Sandbox API", version="5.7.0")
+    sim_fastapi = FastAPI(title="VoiceSentinel Simulation Sandbox API", version="5.8.0")
     _register_exception_handlers(sim_fastapi)
 
     sim_pipeline, scenarios = build_default_pipeline_and_scenarios()
@@ -496,7 +529,7 @@ def create_sim_app() -> FastAPI:
 
     @sim_fastapi.get("/health")
     def sim_health() -> dict[str, str]:
-        return {"status": "ok", "service": "voicesentinel-sim", "version": "5.7.0"}
+        return {"status": "ok", "service": "voicesentinel-sim", "version": "5.8.0"}
 
     @sim_fastapi.get("/api/scenarios")
     def list_scenarios() -> list[dict[str, object]]:

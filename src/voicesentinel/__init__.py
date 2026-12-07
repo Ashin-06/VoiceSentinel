@@ -58,7 +58,7 @@ from voicesentinel.policy.token_store import TokenLifecycleStore
 from voicesentinel.policy.tool_registry import ToolRegistry
 from voicesentinel.policy.vishing_guard import VishingChallengeGuard
 
-__version__ = "5.7.0"
+__version__ = "5.8.0"
 
 __all__ = [
     "ActionPolicyRule",

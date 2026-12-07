@@ -115,11 +115,25 @@ class ReplayFingerprintGuard:
     phrase land near 0.5 bit-error rate, a replay well below ``max_ber``.
     """
 
-    # ponytail: per-process memory; share via the token/audit DB if you run several workers.
-    def __init__(self, max_ber: float = 0.25, min_overlap_s: float = 1.5, ttl_s: float = 86400.0, capacity: int = 256) -> None:
+    def __init__(
+        self,
+        max_ber: float = 0.25,
+        min_overlap_s: float = 1.5,
+        ttl_s: float = 86400.0,
+        capacity: int = 256,
+        db_path: str | None = None,
+    ) -> None:
+        """``db_path`` (SQLite file) shares history across workers/restarts; ``None`` keeps it in-process."""
         import threading
         from collections import deque
 
+        self.db_path = None if db_path in (None, ":memory:") else str(db_path)
+        self.capacity = capacity
+        if self.db_path:
+            with self._db() as con:
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS replay_fp (ts REAL, session_id TEXT, frames INTEGER, fp BLOB)"
+                )
         self.max_ber = max_ber
         self.min_overlap_s = min_overlap_s
         self.ttl_s = ttl_s
@@ -141,6 +155,19 @@ class ReplayFingerprintGuard:
         d = bands[:, :-1] - bands[:, 1:]
         return (d[1:] - d[:-1]) > 0
 
+    def _db(self):
+        import sqlite3
+
+        assert self.db_path is not None
+        return sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
+
+    @staticmethod
+    def _index(keys: np.ndarray) -> dict[int, list[int]]:
+        index: dict[int, list[int]] = {}
+        for i, k in enumerate(keys.tolist()):
+            index.setdefault(k, []).append(i)
+        return index
+
     @staticmethod
     def _keys(fp: np.ndarray) -> np.ndarray:
         return fp.astype(np.int64) @ (1 << np.arange(16, dtype=np.int64))
@@ -154,29 +181,56 @@ class ReplayFingerprintGuard:
         if len(fp) < min_overlap:
             return None
         keys = self._keys(fp)
+        if self.db_path:
+            # BEGIN IMMEDIATE takes SQLite's write lock: compare-and-record is atomic across processes.
+            # ponytail: rebuilds the vote index per call (~capacity x frames); fine at the default capacity.
+            con = self._db()
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                con.execute("DELETE FROM replay_fp WHERE ts < ?", (now - self.ttl_s,))
+                rows = con.execute(
+                    "SELECT ts, session_id, frames, fp FROM replay_fp ORDER BY ts DESC LIMIT ?", (self.capacity,)
+                ).fetchall()
+                entries = []
+                for ts, sid, frames, blob in rows:
+                    prev = np.unpackbits(np.frombuffer(blob, dtype=np.uint8))[: frames * 16].reshape(frames, 16).astype(bool)
+                    entries.append((ts, sid, prev, self._index(self._keys(prev))))
+                match = self._find(fp, keys, entries, session_id, min_overlap)
+                con.execute(
+                    "INSERT INTO replay_fp VALUES (?, ?, ?, ?)",
+                    (now, session_id, len(fp), np.packbits(fp.ravel()).tobytes()),
+                )
+                con.execute(
+                    "DELETE FROM replay_fp WHERE rowid NOT IN (SELECT rowid FROM replay_fp ORDER BY ts DESC LIMIT ?)",
+                    (self.capacity,),
+                )
+                con.execute("COMMIT")
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
+            finally:
+                con.close()
+            return match
         with self._lock:
             while self._entries and now - self._entries[0][0] > self.ttl_s:
                 self._entries.popleft()
-            match = None
-            for _, prev_sid, prev_fp, index in self._entries:
-                if prev_sid == session_id:
-                    continue
-                votes: dict[int, int] = {}
-                for i, k in enumerate(keys.tolist()):
-                    if k == 0:  # silence: no information
-                        continue
-                    for j in index.get(k, ()):
-                        votes[j - i] = votes.get(j - i, 0) + 1
-                for off, _n in sorted(votes.items(), key=lambda kv: -kv[1])[:5]:
-                    a0, b0 = max(0, -off), max(0, off)
-                    n = min(len(fp) - a0, len(prev_fp) - b0)
-                    if n >= min_overlap and float(np.mean(fp[a0 : a0 + n] != prev_fp[b0 : b0 + n])) <= self.max_ber:
-                        match = prev_sid
-                        break
-                if match:
-                    break
-            index_new: dict[int, list[int]] = {}
-            for i, k in enumerate(keys.tolist()):
-                index_new.setdefault(k, []).append(i)
-            self._entries.append((now, session_id, fp, index_new))
+            match = self._find(fp, keys, list(self._entries), session_id, min_overlap)
+            self._entries.append((now, session_id, fp, self._index(keys)))
         return match
+
+    def _find(self, fp, keys, entries, session_id, min_overlap) -> str | None:
+        for _, prev_sid, prev_fp, index in entries:
+            if prev_sid == session_id:
+                continue
+            votes: dict[int, int] = {}
+            for i, k in enumerate(keys.tolist()):
+                if k == 0:  # silence: no information
+                    continue
+                for j in index.get(k, ()):
+                    votes[j - i] = votes.get(j - i, 0) + 1
+            for off, _n in sorted(votes.items(), key=lambda kv: -kv[1])[:5]:
+                a0, b0 = max(0, -off), max(0, off)
+                n = min(len(fp) - a0, len(prev_fp) - b0)
+                if n >= min_overlap and float(np.mean(fp[a0 : a0 + n] != prev_fp[b0 : b0 + n])) <= self.max_ber:
+                    return str(prev_sid)
+        return None

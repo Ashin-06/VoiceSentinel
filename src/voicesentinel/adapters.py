@@ -152,6 +152,25 @@ class OpenAIRealtimeSecurityAdapter:
             proposed_sequence,
             source_channel=source_channel,
         )
+        if plan_report.verdict == "require_confirmation" and plan_report.allowed:
+            # The whole plan needs a human decision: do not run this step on a per-call verdict alone.
+            pending_resp = {
+                "type": "conversation.item.create",
+                "execution_state": "confirmation_required",
+                "duplicate_call_id": False,
+                "plan_violations": list(plan_report.violations),
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": json.dumps(
+                        {"status": "confirmation_required", "plan_verdict": "require_confirmation",
+                         "step_verdicts": plan_report.step_verdicts},
+                        default=str,
+                    ),
+                },
+            }
+            self.coordinator.record_turn_and_result(session_id, call_id, req, pending_resp)
+            return pending_resp
         if plan_report.verdict == "block" or (not plan_report.allowed and plan_report.violations):
             blocked_resp = {
                 "type": "conversation.item.create",
@@ -311,6 +330,14 @@ class OpenAIRealtimeSecurityAdapter:
             parsed_reqs.append(ToolCallRequest(tool_name=str(parsed["name"]), arguments=dict(parsed["arguments"])))
 
         plan_report = self.plan_firewall.evaluate_plan(parsed_reqs, source_channel=source_channel)
+        if plan_report.verdict == "require_confirmation" and plan_report.allowed:
+            return {
+                "plan_allowed": False,
+                "execution_state": "confirmation_required",
+                "violations": list(plan_report.violations),
+                "step_verdicts": plan_report.step_verdicts,
+                "step_responses": [],
+            }
         if plan_report.verdict == "block" or (not plan_report.allowed and plan_report.violations):
             return {
                 "plan_allowed": False,
@@ -330,10 +357,13 @@ class OpenAIRealtimeSecurityAdapter:
             )
             for ev in events
         ]
+        states = [str(r.get("execution_state", "")) for r in step_responses]
+        all_ok = all(st == "executed" for st in states)
         return {
-            "plan_allowed": True,
-            "execution_state": "evaluated",
+            "plan_allowed": all_ok,  # True only when every step actually executed
+            "execution_state": "executed" if all_ok else "partial_or_pending",
             "violations": [],
+            "step_states": states,
             "step_responses": step_responses,
         }
 

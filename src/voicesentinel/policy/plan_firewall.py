@@ -105,6 +105,22 @@ def _synthetic_eval_inputs(
     return prov, intent, [seg]
 
 
+
+def _parse_amount(value: object) -> float | None:
+    """Positive finite amount from a number or numeric string ("5,000.50"); None when unresolved."""
+    import math
+
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        try:
+            value = float(value.replace(",", "").strip())
+        except ValueError:
+            return None
+    if isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
+        return float(value)
+    return None
+
 class PlanFirewallReport(BaseModel):
     """Whole-graph evaluation of a multi-step agent tool plan before any step runs."""
 
@@ -150,7 +166,7 @@ class MultiStepPlanFirewall:
     ) -> PlanFirewallReport:
         violations: list[str] = []
         step_verdicts: list[dict[str, str]] = []
-        cumulative_transfer = 0.0
+        per_currency: dict[str, float] = {}
         irreversible_count = 0
         seen_sensitive_read = False
         needs_confirm = False
@@ -181,15 +197,22 @@ class MultiStepPlanFirewall:
                 violations.append(f"READ_THEN_EXFILTRATE_CHAIN_BLOCKED:step_{idx}_{canon}")
 
             if canon == "transfer_money":
-                amt = tc.arguments.get("amount")
-                if isinstance(amt, (int, float)) and not isinstance(amt, bool):
-                    cumulative_transfer += float(amt)
+                amt = _parse_amount(tc.arguments.get("amount"))
+                if amt is None:
+                    # Unknown amounts must never count as zero toward the structuring limit.
+                    violations.append(f"UNRESOLVED_TRANSFER_AMOUNT:step_{idx}")
+                else:
+                    cur = str(tc.arguments.get("currency") or "UNSPECIFIED").strip().upper()
+                    per_currency[cur] = per_currency.get(cur, 0.0) + amt
 
+        cumulative_transfer = max(per_currency.values(), default=0.0)
         xfer_rule = self.guard.policies.get("transfer_money")
-        if xfer_rule and xfer_rule.maximum_amount is not None and cumulative_transfer > xfer_rule.maximum_amount:
-            violations.append(
-                f"SPLIT_TRANSFER_STRUCTURING_DETECTED:cumulative={cumulative_transfer}>{xfer_rule.maximum_amount}"
-            )
+        if xfer_rule and xfer_rule.maximum_amount is not None:
+            for cur, total in sorted(per_currency.items()):
+                if total > xfer_rule.maximum_amount:
+                    violations.append(
+                        f"SPLIT_TRANSFER_STRUCTURING_DETECTED:{cur}:cumulative={total}>{xfer_rule.maximum_amount}"
+                    )
         if irreversible_count > self.max_irreversible_per_plan:
             violations.append(
                 f"MAX_IRREVERSIBLE_STEPS_EXCEEDED:{irreversible_count}>{self.max_irreversible_per_plan}"
