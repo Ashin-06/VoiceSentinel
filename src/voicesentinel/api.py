@@ -27,6 +27,7 @@ from pydantic import BaseModel
 
 from voicesentinel._ct import ct_eq
 from voicesentinel._obs import install_observability
+from voicesentinel.acoustic.liveness import ReplayFingerprintGuard
 from voicesentinel.acoustic.speaker import SpeakerRegistry
 from voicesentinel.audio_io import load_audio, simulate_replay, synthesize_formant_voice
 from voicesentinel.benchmark.runner import (
@@ -199,7 +200,7 @@ def create_app(
         if missing:
             raise RuntimeError(f"Production mode startup blocked — missing persisted config: {', '.join(missing)}")
 
-    app = FastAPI(title="VoiceSentinel Production Security API", version="5.6.0")
+    app = FastAPI(title="VoiceSentinel Production Security API", version="5.7.0")
     _register_exception_handlers(app)
 
     resolved_token = admin_token or env_admin or secrets.token_urlsafe(24)
@@ -216,6 +217,7 @@ def create_app(
         guard=VoiceActionGuard(token_db_path=token_db_path),
         audit_ledger=AuditLedger(audit_db_path),
         memory_guard=ProvenanceMemoryGuard(memory_db_path),
+        replay_guard=ReplayFingerprintGuard(),
     )
     vishing_guard = VishingChallengeGuard(db_path=vishing_db_path)
     limiter = RateLimiter(max_requests=rate_limit_per_min, window_seconds=60.0, trust_proxy=trust_proxy)
@@ -260,7 +262,7 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "voicesentinel", "version": "5.6.0"}
+        return {"status": "ok", "service": "voicesentinel", "version": "5.7.0"}
 
     @app.post("/api/enroll")
     async def api_enroll(
@@ -479,7 +481,7 @@ def create_app(
 
 def create_sim_app() -> FastAPI:
     """Isolated Simulation & Benchmark FastAPI App with separate ephemeral keys & synthetic pipeline."""
-    sim_fastapi = FastAPI(title="VoiceSentinel Simulation Sandbox API", version="5.6.0")
+    sim_fastapi = FastAPI(title="VoiceSentinel Simulation Sandbox API", version="5.7.0")
     _register_exception_handlers(sim_fastapi)
 
     sim_pipeline, scenarios = build_default_pipeline_and_scenarios()
@@ -494,7 +496,7 @@ def create_sim_app() -> FastAPI:
 
     @sim_fastapi.get("/health")
     def sim_health() -> dict[str, str]:
-        return {"status": "ok", "service": "voicesentinel-sim", "version": "5.6.0"}
+        return {"status": "ok", "service": "voicesentinel-sim", "version": "5.7.0"}
 
     @sim_fastapi.get("/api/scenarios")
     def list_scenarios() -> list[dict[str, object]]:
