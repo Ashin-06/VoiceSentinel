@@ -136,7 +136,7 @@ def middleware_demo() -> None:
             sr=16000,
             tool_call=call,
             session_id=rep.session_id,
-            transcriber=lambda _a, _sr, p=phrase: p,
+            transcriber=lambda _a, _sr: phrase,
         )
     if tok is None:
         console.print("[red]No authorization token obtained.[/red]")

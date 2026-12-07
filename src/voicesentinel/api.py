@@ -217,6 +217,7 @@ def create_app(
     )
     vishing_guard = VishingChallengeGuard(db_path=vishing_db_path)
     limiter = RateLimiter(max_requests=rate_limit_per_min, window_seconds=60.0, trust_proxy=trust_proxy)
+    auth_failures = RateLimiter(max_requests=10, window_seconds=60.0, trust_proxy=trust_proxy)  # 401s per client IP
 
     def _authenticate(x_admin_token: str | None, x_service_token: str | None = None) -> tuple[str, set[str]]:
         token = x_service_token or x_admin_token
@@ -233,7 +234,12 @@ def create_app(
             x_admin_token: str | None = Header(default=None),
             x_service_token: str | None = Header(default=None),
         ) -> str:
-            aid, perms = _authenticate(x_admin_token, x_service_token)
+            try:
+                aid, perms = _authenticate(x_admin_token, x_service_token)
+            except HTTPException as exc:
+                if exc.status_code == 401:
+                    auth_failures.check(f"authfail:{auth_failures.resolve_client_key(request)}")
+                raise
             limiter.check(f"{route_tag}:{limiter.resolve_client_key(request, caller_id=aid)}")
             if perm not in perms:
                 raise HTTPException(status_code=403, detail=f"Forbidden: identity '{aid}' lacks '{perm}' permission.")
