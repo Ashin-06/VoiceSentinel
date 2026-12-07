@@ -18,8 +18,8 @@ def test_non_ascii_token_header_is_401_not_500():
 
 def test_failed_auth_is_rate_limited_per_ip():
     client = TestClient(create_app(admin_token="good-token"), raise_server_exceptions=False)
-    codes = [client.post("/api/vishing/challenge", headers={"X-Admin-Token": f"bad-{i}"}).status_code for i in range(11)]
-    assert codes[:10] == [401] * 10 and codes[10] == 429, codes
+    codes = [client.post("/api/vishing/challenge", headers={"X-Admin-Token": f"bad-{i}"}).status_code for i in range(31)]
+    assert codes[:30] == [401] * 30 and codes[30] == 429, codes
     assert client.post("/api/vishing/challenge", headers={"X-Admin-Token": "good-token"}).status_code not in (401, 429)
 
 

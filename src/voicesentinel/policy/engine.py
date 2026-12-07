@@ -178,6 +178,13 @@ def render_transaction_confirmation(
     )
 
 
+
+class ToolRejectedBeforeSideEffect(Exception):
+    """Raise from a tool handler only when it is certain no external side effect happened.
+
+    Any other exception after dispatch is recorded as OUTCOME_UNKNOWN and needs reconciliation.
+    """
+
 class VoiceActionGuard:
     """Enforces trusted ToolRegistry schemas, durable TokenLifecycleStore, positive authorization & RBAC."""
 
@@ -866,18 +873,20 @@ class SecureToolExecutor:
 
         try:
             out = handler(**call_kwargs)
-        except (TimeoutError, ConnectionError, OSError) as exc:
-            self.guard.token_store.complete_execution(
-                envelope_id=envelope.envelope_id,
-                status="OUTCOME_UNKNOWN",
-                error_detail=f"Transient/crash uncertainty: {exc}",
-            )
-            raise
-        except Exception as exc:
+        except ToolRejectedBeforeSideEffect as exc:
+            # The handler proves it changed nothing (e.g. validation failed before any external call).
             self.guard.token_store.complete_execution(
                 envelope_id=envelope.envelope_id,
                 status="FAILED",
                 error_detail=str(exc),
+            )
+            raise
+        except Exception as exc:
+            # Once dispatched, a side effect may already have happened: never report it as a clean failure.
+            self.guard.token_store.complete_execution(
+                envelope_id=envelope.envelope_id,
+                status="OUTCOME_UNKNOWN",
+                error_detail=f"{type(exc).__name__} after dispatch; reconcile before retrying: {exc}",
             )
             raise
 

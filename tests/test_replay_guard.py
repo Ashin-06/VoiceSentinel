@@ -29,3 +29,12 @@ def test_entries_expire_after_ttl():
     clip = _speechlike(3)
     g.check_and_record(clip, 16000, "a", now=0)
     assert g.check_and_record(clip, 16000, "b", now=100) is None
+
+
+def test_replay_history_is_shared_across_workers(tmp_path):
+    db = str(tmp_path / "replay.sqlite")
+    worker_a, worker_b = ReplayFingerprintGuard(db_path=db), ReplayFingerprintGuard(db_path=db)
+    clip = _speechlike(4)
+    assert worker_a.check_and_record(clip, 16000, "s1") is None
+    assert worker_b.check_and_record(0.7 * clip, 16000, "s2") == "s1"
+    assert ReplayFingerprintGuard(db_path=db).check_and_record(_speechlike(5), 16000, "s3") is None
