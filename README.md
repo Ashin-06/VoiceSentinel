@@ -66,3 +66,12 @@ uv run voicesentinel serve --sim --port 8001  # Isolated simulation sandbox UI
 
 ## Related Repositories
 - **[IndicVoiceSec](https://github.com/Ashin-06/IndicVoiceSec)** · **[VoiceForensics](https://github.com/Ashin-06/VoiceForensics)**
+
+## Docker
+
+```bash
+docker build -t voicesentinel .
+docker run -p 8001:8001 -e VOICESENTINEL_ENV=production ... voicesentinel
+```
+
+Production mode refuses to start without its required secrets (see the API section). Failed logins are limited to 10 per minute per client IP.
