@@ -281,7 +281,7 @@ def test_all_non_health_routes_require_auth_and_telephony_attestation() -> None:
         channel_attestation_map={"root-admin": {SourceChannel.DIRECT_MIC, SourceChannel.TELEPHONY}, "media-svc": {SourceChannel.UPLOADED_MEDIA}},
     )
     client = TestClient(app)
-    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.6.0"}
+    assert client.get("/health").json() == {"status": "ok", "service": "voicesentinel", "version": "5.7.0"}
 
     for route in app.routes:
         if isinstance(route, APIRoute) and route.path.startswith("/api/"):
@@ -310,7 +310,7 @@ def test_top_level_exports_and_middleware_step_up_flow(tmp_path) -> None:
     from voicesentinel.audio_io import synthesize_formant_voice
     from voicesentinel.cli import app as cli_app
 
-    assert voicesentinel.__version__ == "5.6.0"
+    assert voicesentinel.__version__ == "5.7.0"
     mw = voicesentinel.VoiceSentinelMiddleware()
     assert mw.is_durable is False and mw.runtime_mode == "ephemeral_dev"
     owner_audio = synthesize_formant_voice(2.0, f0_hz=118.0, formants_hz=(520, 1450, 2450), sr=16000, seed=11)

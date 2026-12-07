@@ -7,7 +7,7 @@ import uuid
 
 import numpy as np
 
-from voicesentinel.acoustic.liveness import assess_liveness
+from voicesentinel.acoustic.liveness import ReplayFingerprintGuard, assess_liveness
 from voicesentinel.acoustic.prosody import assess_prosody
 from voicesentinel.acoustic.speaker import SpeakerRegistry, diarize_and_attribute
 from voicesentinel.models import (
@@ -40,6 +40,7 @@ class VoiceSentinelPipeline:
         audit_ledger: AuditLedger | None = None,
         memory_guard: ProvenanceMemoryGuard | None = None,
         session_trust: VoiceSessionTrustTracker | None = None,
+        replay_guard: ReplayFingerprintGuard | None = None,
     ) -> None:
         self.registry = registry or SpeakerRegistry()
         self.asr = asr or FasterWhisperASR(model_size="tiny", device="cpu")
@@ -47,6 +48,7 @@ class VoiceSentinelPipeline:
         self.audit = audit_ledger or AuditLedger(":memory:")
         self.memory_guard = memory_guard or ProvenanceMemoryGuard(":memory:")
         self.session_trust = session_trust or VoiceSessionTrustTracker()
+        self.replay_guard = replay_guard  # opt-in: adapters re-analyze rolling buffers under new session ids
 
     def enroll_speaker(
         self, speaker_id: str, role: SpeakerRole, audio: np.ndarray, sr: int = 16000
@@ -168,6 +170,15 @@ class VoiceSentinelPipeline:
                     )
                 )
 
+        replayed_from = self.replay_guard.check_and_record(audio, sr, sid) if self.replay_guard else None
+        if replayed_from:
+            for s in segments:
+                s.liveness = s.liveness.model_copy(update={
+                    "is_live": False,
+                    "status": "replay_suspected",
+                    "replay_indicators": [*s.liveness.replay_indicators, f"digital_replay_of_session:{replayed_from}"],
+                })
+
         provenance = build_provenance_graph(
             session_id=sid,
             segments=segments,
@@ -247,7 +258,7 @@ class VoiceSentinelPipeline:
                 "continuity_alerts": sorted(set(continuity_alerts)),
                 "memory_quarantined": sum(1 for m in memory_events if m.quarantined),
             },
-            tool_versions={"voicesentinel": "5.6.0", "asr": self.asr.name},
+            tool_versions={"voicesentinel": "5.7.0", "asr": self.asr.name},
         )
 
         return AnalysisReport(

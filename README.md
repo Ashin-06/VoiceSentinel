@@ -10,6 +10,10 @@
 
 ---
 
+## v5.7 Digital Replay Fingerprinting
+
+`ReplayFingerprintGuard` catches a recorded clip re-submitted in a new session (digital injection skips the loudspeaker cues that `assess_liveness` relies on). It uses Haitsma-Kalker spectral fingerprints, so it survives gain change, noise and leading silence. It is on in the production API; for the pipeline, opt in with `VoiceSentinelPipeline(replay_guard=ReplayFingerprintGuard())`. Matched sessions are marked `replay_suspected` with indicator `digital_replay_of_session:<id>`.
+
 ## v5.6 Red-Team Engine, Cross-Turn Realtime Plan Firewall & Persistent Trust
 
 - **Voice Agent Red-Team Scenario Engine (`RedTeamScenarioEngine`)**: Executes 9 deterministic sandboxed multi-turn adversarial & benign campaigns (indirect media injection, split structuring, read-then-exfiltrate chains, 900s idle-decay replay, speaker swap, clause spoofing, replay liveness, and duplicate `call_id` double-execution tests) with an isolated sandbox ledger (`attack_success_rate=0.0`, `defense_block_rate=1.0`, `collateral_false_block_rate=0.0`).
