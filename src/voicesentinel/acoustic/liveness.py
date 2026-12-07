@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
+import time
+
 import numpy as np
 from scipy import signal
 
@@ -102,3 +105,78 @@ def assess_liveness(audio: np.ndarray, sr: int = 16000) -> LivenessAssessment:
         cabinet_coloration=round(cabinet_coloration, 4),
         replay_indicators=indicators,
     )
+
+
+class ReplayFingerprintGuard:
+    """Flags audio that re-plays an earlier session's recording (digital injection bypasses loudspeaker cues).
+
+    Haitsma-Kalker style: 16 bits/frame from signs of band-energy differences across time and frequency.
+    Survives gain change, mild noise, resampling and leading silence; two live utterances of the same
+    phrase land near 0.5 bit-error rate, a replay well below ``max_ber``.
+    """
+
+    # ponytail: per-process memory; share via the token/audit DB if you run several workers.
+    def __init__(self, max_ber: float = 0.25, min_overlap_s: float = 1.5, ttl_s: float = 86400.0, capacity: int = 256) -> None:
+        import threading
+        from collections import deque
+
+        self.max_ber = max_ber
+        self.min_overlap_s = min_overlap_s
+        self.ttl_s = ttl_s
+        self._lock = threading.Lock()
+        self._entries: deque[tuple[float, str, np.ndarray, dict[int, list[int]]]] = deque(maxlen=capacity)
+
+    @staticmethod
+    def fingerprint(audio: np.ndarray, sr: int) -> np.ndarray:
+        """Return a (frames, 16) bool matrix; empty when audio is too short or silent."""
+        x = np.asarray(audio, dtype=np.float64).ravel()
+        nper = 1 << int(np.round(np.log2(max(sr * 0.064, 64))))
+        if len(x) < nper * 4:
+            return np.zeros((0, 16), dtype=bool)
+        freqs, _, z = signal.stft(x, fs=sr, nperseg=nper, noverlap=nper - nper // 8, boundary=None)  # dense hop: sub-frame alignment
+        edges = np.geomspace(300.0, min(3000.0, sr / 2 - 1), 18)
+        power = np.abs(z) ** 2
+        bands = np.stack([power[(freqs >= lo) & (freqs < hi)].sum(axis=0) for lo, hi in itertools.pairwise(edges)], axis=1)
+        bands = np.log(bands + 1e-9 * max(float(bands.max()), 1e-12))
+        d = bands[:, :-1] - bands[:, 1:]
+        return (d[1:] - d[:-1]) > 0
+
+    @staticmethod
+    def _keys(fp: np.ndarray) -> np.ndarray:
+        return fp.astype(np.int64) @ (1 << np.arange(16, dtype=np.int64))
+
+    def check_and_record(self, audio: np.ndarray, sr: int, session_id: str, now: float | None = None) -> str | None:
+        """Return the earlier session id this audio replays (or None), then remember this audio."""
+        now = time.time() if now is None else now
+        fp = self.fingerprint(audio, sr)
+        nper = 1 << int(np.round(np.log2(max(sr * 0.064, 64))))
+        min_overlap = int(self.min_overlap_s * sr / (nper // 8))
+        if len(fp) < min_overlap:
+            return None
+        keys = self._keys(fp)
+        with self._lock:
+            while self._entries and now - self._entries[0][0] > self.ttl_s:
+                self._entries.popleft()
+            match = None
+            for _, prev_sid, prev_fp, index in self._entries:
+                if prev_sid == session_id:
+                    continue
+                votes: dict[int, int] = {}
+                for i, k in enumerate(keys.tolist()):
+                    if k == 0:  # silence: no information
+                        continue
+                    for j in index.get(k, ()):
+                        votes[j - i] = votes.get(j - i, 0) + 1
+                for off, _n in sorted(votes.items(), key=lambda kv: -kv[1])[:5]:
+                    a0, b0 = max(0, -off), max(0, off)
+                    n = min(len(fp) - a0, len(prev_fp) - b0)
+                    if n >= min_overlap and float(np.mean(fp[a0 : a0 + n] != prev_fp[b0 : b0 + n])) <= self.max_ber:
+                        match = prev_sid
+                        break
+                if match:
+                    break
+            index_new: dict[int, list[int]] = {}
+            for i, k in enumerate(keys.tolist()):
+                index_new.setdefault(k, []).append(i)
+            self._entries.append((now, session_id, fp, index_new))
+        return match

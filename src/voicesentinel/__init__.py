@@ -1,5 +1,6 @@
 """VoiceSentinel: Security Middleware for Voice AI, Speech Models, and Audio Agents."""
 
+from voicesentinel.acoustic.liveness import ReplayFingerprintGuard
 from voicesentinel.acoustic.speaker import SpeakerRegistry
 from voicesentinel.adapters import (
     LiveKitAgentSecurityHook,
@@ -57,7 +58,7 @@ from voicesentinel.policy.token_store import TokenLifecycleStore
 from voicesentinel.policy.tool_registry import ToolRegistry
 from voicesentinel.policy.vishing_guard import VishingChallengeGuard
 
-__version__ = "5.6.0"
+__version__ = "5.7.0"
 
 __all__ = [
     "ActionPolicyRule",
@@ -80,6 +81,7 @@ __all__ = [
     "RedTeamScenario",
     "RedTeamScenarioEngine",
     "RedTeamSuiteReport",
+    "ReplayFingerprintGuard",
     "SecureToolExecutor",
     "SourceChannel",
     "SpeakerRegistry",
