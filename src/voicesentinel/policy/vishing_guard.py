@@ -18,6 +18,7 @@ from pathlib import Path
 import duckdb
 import numpy as np
 
+from voicesentinel._ct import ct_eq
 from voicesentinel.acoustic.liveness import assess_liveness
 from voicesentinel.models import (
     PublicVishingChallenge,
@@ -330,7 +331,7 @@ class VishingChallengeGuard:
             stored_ch.expected_response_tokens,
             stored_ch.expires_at,
         )
-        sig_ok = hmac.compare_digest(expected_sig, stored_ch.signature)
+        sig_ok = ct_eq(expected_sig, stored_ch.signature)
         not_expired = time.time() <= stored_ch.expires_at
 
         actual_tokens = self._normalize_tokens(spoken_transcript)

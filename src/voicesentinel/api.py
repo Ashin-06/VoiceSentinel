@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import json
 import os
 import secrets
@@ -26,6 +25,7 @@ from fastapi import (
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
+from voicesentinel._ct import ct_eq
 from voicesentinel.acoustic.speaker import SpeakerRegistry
 from voicesentinel.audio_io import load_audio, simulate_replay, synthesize_formant_voice
 from voicesentinel.benchmark.runner import (
@@ -223,7 +223,7 @@ def create_app(
         if not token:
             raise HTTPException(status_code=401, detail="Unauthorized: X-Admin-Token or X-Service-Token required.")
         for aid, (tok, perms) in identities.items():
-            if hmac.compare_digest(token, tok):
+            if ct_eq(token, tok):
                 return aid, perms
         raise HTTPException(status_code=401, detail="Unauthorized: invalid credentials.")
 

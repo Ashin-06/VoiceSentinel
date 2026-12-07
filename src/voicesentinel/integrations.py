@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 
+from voicesentinel._ct import ct_eq
 from voicesentinel.acoustic.liveness import assess_liveness
 from voicesentinel.acoustic.speaker import SpeakerRegistry
 from voicesentinel.models import (
@@ -143,7 +144,7 @@ class StepUpConfirmationFlow:
             raise PermissionError("Confirmation session_id mismatch.")
 
         actual_hash = _compute_args_hash(tool_call.arguments)
-        if not hmac.compare_digest(actual_hash, str(row["arguments_hash"])):
+        if not ct_eq(actual_hash, str(row["arguments_hash"])):
             raise PermissionError("Confirmation arguments_hash mismatch (TOCTOU modification rejected).")
 
         canon_action, _, _ = action_guard.tool_registry.resolve(tool_call.tool_name)
@@ -191,7 +192,7 @@ class StepUpConfirmationFlow:
                 speaker_id=approver_speaker_id,
                 oob_secret=out_of_band_secret,
             )
-            if not hmac.compare_digest(expected_rcpt, out_of_band_receipt):
+            if not ct_eq(expected_rcpt, out_of_band_receipt):
                 raise PermissionError("APPROVAL_OOB_RECEIPT_INVALID")
         elif transcriber is not None:
             spoken = transcriber(approver_audio, sr)

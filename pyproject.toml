@@ -29,6 +29,7 @@ dependencies = [
     "av>=13.0.0",
     "edge-tts>=6.1.12",
     "fastapi>=0.115.0",
+    "opentelemetry-api>=1.46.1",  # fastapi>=0.165 calls get_logger with 3 positional args
     "uvicorn[standard]>=0.30.0",
     "websockets>=13.0",
     "python-multipart>=0.0.9",
