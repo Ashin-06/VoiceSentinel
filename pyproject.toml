@@ -79,3 +79,7 @@ extend-immutable-calls = [
     "typer.Argument",
     "typer.Option",
 ]
+
+[[tool.mypy.overrides]]
+module = ["av", "av.*"]
+follow_imports = "skip"  # PyAV stubs are stricter than its runtime; treat as Any
