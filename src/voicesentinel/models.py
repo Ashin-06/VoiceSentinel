@@ -58,7 +58,7 @@ class SpeakerAttribution(BaseModel):
 class LivenessAssessment(BaseModel):
     liveness_score: float = Field(ge=0.0, le=1.0)
     is_live: bool
-    status: str = "live"  # live | replay_suspected | insufficient_audio
+    status: str = "live"  # live | replay_suspected (acoustic cues) | known_recording_replay (fingerprint match) | insufficient_audio
     high_freq_ratio: float
     low_band_ratio: float
     reverb_tail_ratio: float
