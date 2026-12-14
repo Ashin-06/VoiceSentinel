@@ -9,6 +9,7 @@ Upgrades v5.5 with:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import inspect
 import json
@@ -38,7 +39,9 @@ class PlanSessionCoordinator:
 
     Memory is bounded: idle sessions expire after ``session_ttl_s``, at most ``max_sessions`` are kept, and each
     session caches at most ``max_results_per_session`` call results.
-    ponytail: in-process state; a multi-worker deployment needs sticky sessions or a shared store.
+
+    Pass ``db_path`` (a SQLite file) to share history and call_id claims across worker processes and restarts;
+    every read-modify-write runs under SQLite's write lock (``BEGIN IMMEDIATE``), so claims stay atomic.
     """
 
     IN_FLIGHT_TIMEOUT_S = 120.0  # a crashed handler's claim lapses so the call can be retried
@@ -50,7 +53,22 @@ class PlanSessionCoordinator:
         session_ttl_s: float = 3600.0,
         max_sessions: int = 10_000,
         max_results_per_session: int = 256,
+        db_path: str | None = None,
     ) -> None:
+        self.db_path = None if db_path in (None, ":memory:") else str(db_path)
+        if self.db_path:
+            with contextlib.closing(self._db()) as con:
+                con.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS plan_calls (
+                        session_id TEXT, call_id TEXT, state TEXT, started REAL, updated REAL, response TEXT,
+                        PRIMARY KEY (session_id, call_id));
+                    CREATE TABLE IF NOT EXISTS plan_history (
+                        seq INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, ts REAL, tool_call TEXT);
+                    CREATE TABLE IF NOT EXISTS plan_sessions (session_id TEXT PRIMARY KEY, last_seen REAL);
+                    CREATE INDEX IF NOT EXISTS plan_history_sid ON plan_history (session_id, seq);
+                    """
+                )
         self.max_history_per_session = max(4, int(max_history_per_session))
         self.session_ttl_s = session_ttl_s
         self.max_sessions = max_sessions
@@ -60,6 +78,41 @@ class PlanSessionCoordinator:
         self._results: dict[str, OrderedDict[str, dict[str, Any]]] = {}
         self._in_flight: dict[tuple[str, str], float] = {}
         self._last_seen: OrderedDict[str, float] = OrderedDict()
+
+    def _db(self):
+        import sqlite3
+
+        assert self.db_path is not None
+        return sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
+
+    def _tx(self, fn):
+        """Run ``fn(con, now)`` inside one write-locked SQLite transaction (wall clock: shared across processes)."""
+        con = self._db()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            out = fn(con, time.time())
+            con.execute("COMMIT")
+            return out
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+        finally:
+            con.close()
+
+    def _db_touch(self, con, session_id: str, now: float) -> None:
+        con.execute("INSERT OR REPLACE INTO plan_sessions VALUES (?, ?)", (session_id, now))
+        stale = [r[0] for r in con.execute(
+            "SELECT session_id FROM plan_sessions WHERE last_seen < ? OR session_id IN ("
+            " SELECT session_id FROM plan_sessions ORDER BY last_seen DESC LIMIT -1 OFFSET ?)",
+            (now - self.session_ttl_s, self.max_sessions),
+        )]
+        for sid in stale:
+            self._db_drop(con, sid)
+
+    @staticmethod
+    def _db_drop(con, session_id: str) -> None:
+        for table in ("plan_sessions", "plan_calls", "plan_history"):
+            con.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
 
     def _touch(self, session_id: str, now: float) -> None:
         self._last_seen[session_id] = now
@@ -79,6 +132,9 @@ class PlanSessionCoordinator:
 
     def close_session(self, session_id: str) -> None:
         """Explicit plan boundary: forget the session's history and cached results."""
+        if self.db_path:
+            self._tx(lambda con, _now: self._db_drop(con, session_id))
+            return
         with self._lock:
             self._drop(session_id)
 
@@ -87,6 +143,8 @@ class PlanSessionCoordinator:
         or ``None`` after atomically claiming the call_id for the caller."""
         if not call_id:
             return None
+        if self.db_path:
+            return self._tx(lambda con, now: self._db_claim(con, session_id, call_id, now))
         now = time.monotonic()
         with self._lock:
             self._touch(session_id, now)
@@ -96,20 +154,47 @@ class PlanSessionCoordinator:
                 return dict(cached)
             started = self._in_flight.get((session_id, call_id))
             if started is not None and now - started < self.IN_FLIGHT_TIMEOUT_S:
-                return {
-                    "type": "conversation.item.create",
-                    "execution_state": "in_progress",
-                    "duplicate_call_id": True,
-                    "item": {
-                        "type": "function_call_output",
-                        "call_id": call_id,
-                        "output": json.dumps({"status": "in_progress"}),
-                    },
-                }
+                return self._in_progress(call_id)
             self._in_flight[(session_id, call_id)] = now
             return None
 
+    def _db_claim(self, con, session_id: str, call_id: str, now: float) -> dict[str, Any] | None:
+        self._db_touch(con, session_id, now)
+        row = con.execute(
+            "SELECT state, started, response FROM plan_calls WHERE session_id = ? AND call_id = ?",
+            (session_id, call_id),
+        ).fetchone()
+        if row and row[0] == "done":
+            return dict(json.loads(row[2]))
+        if row and row[0] == "in_flight" and now - row[1] < self.IN_FLIGHT_TIMEOUT_S:
+            return self._in_progress(call_id)
+        con.execute(
+            "INSERT OR REPLACE INTO plan_calls VALUES (?, ?, 'in_flight', ?, ?, NULL)", (session_id, call_id, now, now)
+        )
+        return None
+
+    @staticmethod
+    def _in_progress(call_id: str) -> dict[str, Any]:
+        return {
+            "type": "conversation.item.create",
+            "execution_state": "in_progress",
+            "duplicate_call_id": True,
+            "item": {
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": json.dumps({"status": "in_progress"}),
+            },
+        }
+
     def preview_plan(self, session_id: str, next_call: ToolCallRequest) -> list[ToolCallRequest]:
+        if self.db_path:
+            with contextlib.closing(self._db()) as con:
+                rows = con.execute(
+                    "SELECT tool_call FROM (SELECT seq, tool_call FROM plan_history WHERE session_id = ?"
+                    " ORDER BY seq DESC LIMIT ?) ORDER BY seq",
+                    (session_id, self.max_history_per_session),
+                ).fetchall()
+            return [*(ToolCallRequest.model_validate_json(r[0]) for r in rows), next_call]
         with self._lock:
             hist = list(self._history.get(session_id, ()))
         return [*hist, next_call]
@@ -121,6 +206,32 @@ class PlanSessionCoordinator:
         tool_call: ToolCallRequest,
         response: dict[str, Any],
     ) -> None:
+        if self.db_path:
+            def write(con, now: float) -> None:
+                self._db_touch(con, session_id, now)
+                con.execute(
+                    "INSERT INTO plan_history (session_id, ts, tool_call) VALUES (?, ?, ?)",
+                    (session_id, now, tool_call.model_dump_json()),
+                )
+                con.execute(
+                    "DELETE FROM plan_history WHERE session_id = ? AND seq NOT IN ("
+                    " SELECT seq FROM plan_history WHERE session_id = ? ORDER BY seq DESC LIMIT ?)",
+                    (session_id, session_id, self.max_history_per_session),
+                )
+                if call_id:
+                    con.execute(
+                        "INSERT OR REPLACE INTO plan_calls VALUES (?, ?, 'done', ?, ?, ?)",
+                        (session_id, call_id, now, now, json.dumps(response, default=str)),
+                    )
+                    con.execute(
+                        "DELETE FROM plan_calls WHERE session_id = ? AND state = 'done' AND call_id NOT IN ("
+                        " SELECT call_id FROM plan_calls WHERE session_id = ? AND state = 'done'"
+                        " ORDER BY updated DESC LIMIT ?)",
+                        (session_id, session_id, self.max_results_per_session),
+                    )
+
+            self._tx(write)
+            return
         with self._lock:
             self._touch(session_id, time.monotonic())
             q = self._history.setdefault(session_id, deque(maxlen=self.max_history_per_session))
