@@ -175,7 +175,7 @@ class VoiceSentinelPipeline:
             for s in segments:
                 s.liveness = s.liveness.model_copy(update={
                     "is_live": False,
-                    "status": "replay_suspected",
+                    "status": "known_recording_replay",  # fingerprint match, distinct from acoustic replay_suspected
                     "replay_indicators": [*s.liveness.replay_indicators, f"digital_replay_of_session:{replayed_from}"],
                 })
 
@@ -258,7 +258,7 @@ class VoiceSentinelPipeline:
                 "continuity_alerts": sorted(set(continuity_alerts)),
                 "memory_quarantined": sum(1 for m in memory_events if m.quarantined),
             },
-            tool_versions={"voicesentinel": "5.8.0", "asr": self.asr.name},
+            tool_versions={"voicesentinel": "5.9.0", "asr": self.asr.name},
         )
 
         return AnalysisReport(

@@ -1,4 +1,4 @@
-# VoiceSentinel (v5.8)
+# VoiceSentinel (v5.9)
 
 [![CI](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
@@ -9,6 +9,13 @@
 > **Research & Deployment Topology Notice:** VoiceSentinel is an experimental security middleware and research prototype. The embedded DuckDB stores support single-host multi-process workers via short-lived connections + retry backoff (`VS-46`/`VS-49`); multi-host horizontal replicas should place PostgreSQL/Redis behind the same store interface. Note: the PyPI name `voicesentinel` is occupied by an unrelated package; install from source or git. See [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ---
+
+## v5.9 Bounded Plan State & Distinct Replay Evidence
+
+- **`PlanSessionCoordinator` claims each `call_id` atomically.** Concurrent duplicates get `in_progress` instead of running twice.
+- **Memory is bounded.** Idle sessions expire (`session_ttl_s`), at most `max_sessions` are kept, and per-session results are capped. `close_session()` marks an explicit plan boundary.
+- **A digital fingerprint match is reported as `known_recording_replay`**, separate from the acoustic `replay_suspected`.
+- **CI audits locked dependencies with pip-audit.**
 
 ## v5.8 Audit Fixes
 

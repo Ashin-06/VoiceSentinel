@@ -44,3 +44,38 @@ def test_plan_firewall_counts_string_amounts_and_blocks_unresolved_ones():
     assert _parse_amount("5,000.50") == 5000.5 and _parse_amount(3) == 3.0
     for bad in ("five thousand", float("nan"), -10, True, None, 0):
         assert _parse_amount(bad) is None
+
+
+def test_coordinator_claims_call_ids_atomically_and_bounds_memory():
+    import threading
+
+    from voicesentinel.adapters import PlanSessionCoordinator
+    from voicesentinel.models import ToolCallRequest
+
+    c = PlanSessionCoordinator(max_sessions=3, max_results_per_session=2)
+    claims = []
+    barrier = threading.Barrier(8)
+
+    def race():
+        barrier.wait()
+        claims.append(c.get_cached_call("s", "call-1"))
+
+    threads = [threading.Thread(target=race) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert claims.count(None) == 1  # exactly one request may execute
+    assert all(x["execution_state"] == "in_progress" for x in claims if x is not None)
+
+    req = ToolCallRequest(tool_name="noop", arguments={})
+    c.record_turn_and_result("s", "call-1", req, {"execution_state": "executed"})
+    assert c.get_cached_call("s", "call-1")["execution_state"] == "executed"
+    for i in range(3):
+        c.record_turn_and_result("s", f"x{i}", req, {"execution_state": "executed"})
+    assert c.get_cached_call("s", "call-1") is None  # evicted (cap 2); a fresh claim
+    for i in range(5):
+        c.record_turn_and_result(f"other-{i}", "", req, {})
+    assert "s" not in c._history  # oldest sessions evicted beyond max_sessions
+    c.close_session("other-4")
+    assert "other-4" not in c._history
