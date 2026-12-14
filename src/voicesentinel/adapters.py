@@ -13,7 +13,8 @@ import hashlib
 import inspect
 import json
 import threading
-from collections import deque
+import time
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from typing import Any
 
@@ -33,20 +34,80 @@ from voicesentinel.policy.plan_firewall import MultiStepPlanFirewall, PlanFirewa
 
 
 class PlanSessionCoordinator:
-    """Tracks per-session tool call history for cross-turn plan firewalling & call_id idempotency."""
+    """Per-session tool history for cross-turn plan firewalling, with atomic call_id idempotency.
 
-    def __init__(self, *, max_history_per_session: int = 32) -> None:
+    Memory is bounded: idle sessions expire after ``session_ttl_s``, at most ``max_sessions`` are kept, and each
+    session caches at most ``max_results_per_session`` call results.
+    ponytail: in-process state; a multi-worker deployment needs sticky sessions or a shared store.
+    """
+
+    IN_FLIGHT_TIMEOUT_S = 120.0  # a crashed handler's claim lapses so the call can be retried
+
+    def __init__(
+        self,
+        *,
+        max_history_per_session: int = 32,
+        session_ttl_s: float = 3600.0,
+        max_sessions: int = 10_000,
+        max_results_per_session: int = 256,
+    ) -> None:
         self.max_history_per_session = max(4, int(max_history_per_session))
+        self.session_ttl_s = session_ttl_s
+        self.max_sessions = max_sessions
+        self.max_results_per_session = max_results_per_session
         self._lock = threading.Lock()
         self._history: dict[str, deque[ToolCallRequest]] = {}
-        self._call_results: dict[tuple[str, str], dict[str, Any]] = {}
+        self._results: dict[str, OrderedDict[str, dict[str, Any]]] = {}
+        self._in_flight: dict[tuple[str, str], float] = {}
+        self._last_seen: OrderedDict[str, float] = OrderedDict()
+
+    def _touch(self, session_id: str, now: float) -> None:
+        self._last_seen[session_id] = now
+        self._last_seen.move_to_end(session_id)
+        while self._last_seen:
+            oldest, seen = next(iter(self._last_seen.items()))
+            if now - seen <= self.session_ttl_s and len(self._last_seen) <= self.max_sessions:
+                break
+            self._drop(oldest)
+
+    def _drop(self, session_id: str) -> None:
+        self._last_seen.pop(session_id, None)
+        self._history.pop(session_id, None)
+        self._results.pop(session_id, None)
+        for key in [k for k in self._in_flight if k[0] == session_id]:
+            self._in_flight.pop(key, None)
+
+    def close_session(self, session_id: str) -> None:
+        """Explicit plan boundary: forget the session's history and cached results."""
+        with self._lock:
+            self._drop(session_id)
 
     def get_cached_call(self, session_id: str, call_id: str) -> dict[str, Any] | None:
+        """Return the cached response, an ``in_progress`` response if another request holds this call_id,
+        or ``None`` after atomically claiming the call_id for the caller."""
         if not call_id:
             return None
+        now = time.monotonic()
         with self._lock:
-            cached = self._call_results.get((session_id, call_id))
-            return dict(cached) if cached is not None else None
+            self._touch(session_id, now)
+            session_results = self._results.get(session_id)
+            cached = session_results.get(call_id) if session_results is not None else None
+            if cached is not None:
+                return dict(cached)
+            started = self._in_flight.get((session_id, call_id))
+            if started is not None and now - started < self.IN_FLIGHT_TIMEOUT_S:
+                return {
+                    "type": "conversation.item.create",
+                    "execution_state": "in_progress",
+                    "duplicate_call_id": True,
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": json.dumps({"status": "in_progress"}),
+                    },
+                }
+            self._in_flight[(session_id, call_id)] = now
+            return None
 
     def preview_plan(self, session_id: str, next_call: ToolCallRequest) -> list[ToolCallRequest]:
         with self._lock:
@@ -61,10 +122,15 @@ class PlanSessionCoordinator:
         response: dict[str, Any],
     ) -> None:
         with self._lock:
+            self._touch(session_id, time.monotonic())
             q = self._history.setdefault(session_id, deque(maxlen=self.max_history_per_session))
             q.append(tool_call)
             if call_id:
-                self._call_results[(session_id, call_id)] = dict(response)
+                self._in_flight.pop((session_id, call_id), None)
+                res = self._results.setdefault(session_id, OrderedDict())
+                res[call_id] = dict(response)
+                while len(res) > self.max_results_per_session:
+                    res.popitem(last=False)
 
 
 class OpenAIRealtimeSecurityAdapter:

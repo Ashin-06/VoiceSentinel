@@ -201,7 +201,7 @@ def create_app(
         if missing:
             raise RuntimeError(f"Production mode startup blocked — missing persisted config: {', '.join(missing)}")
 
-    app = FastAPI(title="VoiceSentinel Production Security API", version="5.8.0")
+    app = FastAPI(title="VoiceSentinel Production Security API", version="5.9.0")
     _register_exception_handlers(app)
 
     resolved_token = admin_token or env_admin or secrets.token_urlsafe(24)
@@ -266,7 +266,7 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, str]:
-        return {"status": "ok", "service": "voicesentinel", "version": "5.8.0"}
+        return {"status": "ok", "service": "voicesentinel", "version": "5.9.0"}
 
     @app.post("/api/enroll")
     async def api_enroll(
@@ -514,7 +514,7 @@ def create_app(
 
 def create_sim_app() -> FastAPI:
     """Isolated Simulation & Benchmark FastAPI App with separate ephemeral keys & synthetic pipeline."""
-    sim_fastapi = FastAPI(title="VoiceSentinel Simulation Sandbox API", version="5.8.0")
+    sim_fastapi = FastAPI(title="VoiceSentinel Simulation Sandbox API", version="5.9.0")
     _register_exception_handlers(sim_fastapi)
 
     sim_pipeline, scenarios = build_default_pipeline_and_scenarios()
@@ -529,7 +529,7 @@ def create_sim_app() -> FastAPI:
 
     @sim_fastapi.get("/health")
     def sim_health() -> dict[str, str]:
-        return {"status": "ok", "service": "voicesentinel-sim", "version": "5.8.0"}
+        return {"status": "ok", "service": "voicesentinel-sim", "version": "5.9.0"}
 
     @sim_fastapi.get("/api/scenarios")
     def list_scenarios() -> list[dict[str, object]]:

@@ -18,6 +18,10 @@ jobs:
         run: uv sync --frozen
       - name: Lint with ruff
         run: uv run ruff check .
+      - name: Audit locked dependencies for known vulnerabilities
+        run: |
+          uv export --frozen --no-hashes --no-dev --no-emit-project -o /tmp/req.txt
+          uvx pip-audit -r /tmp/req.txt --no-deps --disable-pip
       - name: Type-check with mypy
         run: uv run mypy --ignore-missing-imports src
       - name: Build Docker image
