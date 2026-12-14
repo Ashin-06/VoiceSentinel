@@ -1,4 +1,4 @@
-# VoiceSentinel (v5.9)
+# VoiceSentinel (v5.10)
 
 [![CI](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml/badge.svg)](https://github.com/Ashin-06/VoiceSentinel/actions/workflows/ci.yml)
 ![Python 3.11-3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
@@ -9,6 +9,15 @@
 > **Research & Deployment Topology Notice:** VoiceSentinel is an experimental security middleware and research prototype. The embedded DuckDB stores support single-host multi-process workers via short-lived connections + retry backoff (`VS-46`/`VS-49`); multi-host horizontal replicas should place PostgreSQL/Redis behind the same store interface. Note: the PyPI name `voicesentinel` is occupied by an unrelated package; install from source or git. See [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ---
+
+## v5.10 Shared Plan State Across Workers
+
+`PlanSessionCoordinator(db_path="plan.sqlite")` keeps tool history, cached results and `call_id` claims in SQLite, so all worker processes enforce one cross-turn plan and one execution per `call_id`. Every read-modify-write runs under SQLite's write lock (`BEGIN IMMEDIATE`). The default stays in-process.
+
+```python
+coordinator = PlanSessionCoordinator(db_path="/var/lib/voicesentinel/plan.sqlite")
+adapter = OpenAIRealtimeSecurityAdapter(middleware, coordinator=coordinator)
+```
 
 ## v5.9 Bounded Plan State & Distinct Replay Evidence
 
@@ -27,7 +36,7 @@
 - **No long-lived tokens in WebSocket URLs.** `POST /api/ws-ticket` issues a single-use ticket valid for 30 s; `?token=` is no longer accepted.
 - **Proxy-aware rate limits use the trusted hop.** The last `X-Forwarded-For` entry is used, not the client-controlled first one.
 
-**Still research-grade (roadmap):** the speaker and liveness signals use handcrafted features calibrated on synthetic priors, and plan-history state lives in process memory. Do not use an acoustic score as the only authority for high-impact actions.
+**Still research-grade (roadmap):** the speaker and liveness signals use handcrafted features calibrated on synthetic priors, Do not use an acoustic score as the only authority for high-impact actions.
 
 ## v5.7 Digital Replay Fingerprinting
 
