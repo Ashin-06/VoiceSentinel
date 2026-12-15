@@ -12,3 +12,6 @@ build/
 *.duckdb.wal
 .DS_Store
 Thumbs.db
+
+# Code map for AI agents (see AGENTS.md)
+graphify-out/
